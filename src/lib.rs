@@ -1,5 +1,6 @@
 pub mod cache;
 pub mod config;
+pub mod dashboard;
 pub mod firewall;
 pub mod limiter;
 pub mod pricing;
@@ -110,6 +111,8 @@ pub fn build_app_with_state(
 
     let router = Router::new()
         .route("/healthz", get(healthz))
+        .route("/dashboard", get(dashboard::dashboard_page))
+        .route("/api/stats", get(dashboard::stats_api))
         .route("/v1/chat/completions", post(proxy::chat_completions))
         .with_state(state);
 
