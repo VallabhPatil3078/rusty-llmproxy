@@ -77,6 +77,13 @@ async fn run_server() {
         "Starting rusty-llmproxy"
     );
 
+    if !bind_addr.ip().is_loopback() {
+        tracing::warn!(
+            %bind_addr,
+            "Proxy is bound to a non-loopback address; /dashboard, /api/stats, and /healthz have no built-in auth"
+        );
+    }
+
     if config.log_bodies {
         tracing::warn!(
             "Opt-in body logging is ENABLED (LOG_BODIES=true); sanitized request/response snippets will be stored in SQLite"

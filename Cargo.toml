@@ -46,3 +46,8 @@ sha2 = "0.10"
 [dev-dependencies]
 # Extra Tokio helpers (TCP writes + timeouts) for the mock SSE server in tests/
 tokio = { version = "1", features = ["io-util", "time"] }
+
+[profile.release]
+# Produce a compact, fast release binary with debug symbols stripped.
+lto = "thin"
+strip = "symbols"

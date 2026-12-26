@@ -65,16 +65,28 @@ impl ResponseCache {
         let mut hasher = Sha256::new();
         hasher.update(upstream_base_url.as_bytes());
         hasher.update(b"\0");
-        if let Some(auth) = auth_header {
-            hasher.update(Sha256::digest(auth));
+        match auth_header {
+            Some(auth) => {
+                hasher.update([1u8]);
+                hasher.update(Sha256::digest(auth));
+            }
+            None => hasher.update([0u8]),
         }
         hasher.update(b"\0");
-        if let Some(accept) = accept_header {
-            hasher.update(accept);
+        match accept_header {
+            Some(accept) => {
+                hasher.update([1u8]);
+                hasher.update(accept);
+            }
+            None => hasher.update([0u8]),
         }
         hasher.update(b"\0");
-        if let Some(ct) = content_type_header {
-            hasher.update(ct);
+        match content_type_header {
+            Some(ct) => {
+                hasher.update([1u8]);
+                hasher.update(ct);
+            }
+            None => hasher.update([0u8]),
         }
         hasher.update(b"\0");
         hasher.update(body);
