@@ -8,7 +8,9 @@ use axum::{
     routing::post,
     Json, Router,
 };
-use rusty_llmproxy::{build_app, config::Config};
+use rusty_llmproxy::{
+    build_app_with_state, config::Config, pricing::PricingTable, telemetry::TelemetryStore,
+};
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -32,11 +34,14 @@ async fn spawn_router(router: Router) -> (SocketAddr, JoinHandle<()>) {
     (addr, handle)
 }
 
-/// Start the proxy pointing at `upstream_base_url` on an ephemeral port.
+/// Start the proxy pointing at `upstream_base_url` on an ephemeral port,
+/// backed by an isolated in-memory SQLite DB so tests never touch disk.
 async fn spawn_proxy(upstream_base_url: String) -> (SocketAddr, JoinHandle<()>) {
     let config =
         Config::parse_values("127.0.0.1:0", &upstream_base_url).expect("valid test proxy config");
-    let app = build_app(config).expect("build proxy app");
+    let telemetry = TelemetryStore::open_in_memory().expect("open in-memory telemetry db");
+    let app =
+        build_app_with_state(config, telemetry, PricingTable::default()).expect("build proxy app");
     spawn_router(app).await
 }
 
