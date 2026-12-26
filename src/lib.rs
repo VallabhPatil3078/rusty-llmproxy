@@ -44,10 +44,15 @@ async fn healthz(State(state): State<AppState>) -> Json<HealthResponse> {
 /// Exposed from the library crate so both `src/main.rs` and integration tests
 /// in `tests/` exercise the exact same routes and HTTP client configuration.
 pub fn build_app(config: Config) -> Result<Router, String> {
-    // Set only a connect timeout (not a total request timeout).
-    // A total timeout would cut off long-running SSE streams mid-generation.
     let http_client = reqwest::Client::builder()
+        // Set connect timeout and per-read idle timeout (not a total request timeout).
+        // `read_timeout` resets on every received chunk, so active long SSE streams
+        // continue uninterrupted while genuinely stalled connections fail cleanly.
         .connect_timeout(Duration::from_secs(10))
+        .read_timeout(Duration::from_secs(60))
+        // Disable automatic redirect following so the proxy returns 3xx directly
+        // instead of replaying POST request bodies to a redirect target.
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|err| format!("Failed to build upstream HTTP client: {err}"))?;
 
