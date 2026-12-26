@@ -1,3 +1,6 @@
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Instant;
 
 use axum::{
@@ -10,8 +13,12 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
+use futures_core::Stream;
 use serde::{Deserialize, Serialize};
 
+use crate::pricing::PricingTable;
+use crate::telemetry::{now_unix_ms, RequestLogEntry, TelemetryStore};
+use crate::usage::UsageCollector;
 use crate::AppState;
 
 /// Cap logged model identifiers so oversized client inputs cannot flood logs.
@@ -53,10 +60,9 @@ const FORWARDED_RESPONSE_HEADERS: [HeaderName; 5] = [
 
 /// Forward `POST /v1/chat/completions` to the configured upstream API.
 ///
-/// For streaming (`"stream": true`) responses, `reqwest::Response::bytes_stream()`
-/// is passed straight into `axum::body::Body::from_stream(...)`. Each chunk is
-/// yielded to the client as soon as it arrives from upstream, preserving
-/// real-time Server-Sent Events (SSE) without buffering the full response.
+/// Each response chunk is yielded immediately via `TelemetryStream` so real-time
+/// SSE streaming stays unbuffered while token usage, total duration, estimated
+/// cost, and mid-stream errors are captured into SQLite once the stream finishes.
 pub async fn chat_completions(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -64,7 +70,12 @@ pub async fn chat_completions(
 ) -> Response {
     let started_at = Instant::now();
     let meta = extract_request_meta(&body);
-    let model = truncate_for_log(meta.model.as_deref().unwrap_or("unknown"));
+    let request_model = meta
+        .model
+        .as_deref()
+        .filter(|m| !m.trim().is_empty())
+        .map(truncate_for_log);
+    let log_model = request_model.as_deref().unwrap_or("unknown");
 
     let upstream_url = build_chat_completions_url(&state.config.upstream_base_url);
     let mut request = state.http_client.post(&upstream_url);
@@ -86,33 +97,41 @@ pub async fn chat_completions(
     let upstream_resp = match request.body(body).send().await {
         Ok(resp) => resp,
         Err(err) => {
-            let latency_ms = started_at.elapsed().as_millis() as u64;
+            let elapsed_ms = started_at.elapsed().as_millis() as u64;
             // Strip URL details so credentials or query params never appear in logs.
             let safe_err = err.without_url();
             tracing::warn!(
-                model,
+                model = log_model,
                 stream = meta.stream,
-                latency_ms,
+                latency_ms = elapsed_ms,
                 error = %safe_err,
                 "Upstream request failed"
+            );
+            record_telemetry(
+                &state.telemetry,
+                RequestLogEntry {
+                    ts_ms: now_unix_ms(),
+                    method: "POST".to_string(),
+                    path: "/v1/chat/completions".to_string(),
+                    model: log_model.to_string(),
+                    stream: meta.stream,
+                    status: StatusCode::BAD_GATEWAY.as_u16(),
+                    ttfb_ms: elapsed_ms,
+                    duration_ms: elapsed_ms,
+                    prompt_tokens: None,
+                    completion_tokens: None,
+                    total_tokens: None,
+                    estimated_cost_usd: None,
+                    error_kind: Some("upstream_request_error".to_string()),
+                },
             );
             return error_response(StatusCode::BAD_GATEWAY, "Upstream request failed");
         }
     };
 
     let status = upstream_resp.status();
-    // For streaming requests this measures time-to-first-headers (TTFB);
-    // total stream duration + mid-stream error inspection arrive in Phase 2.
-    let latency_ms = started_at.elapsed().as_millis() as u64;
-
-    // Log metadata only; prompt and response bodies stay out of logs by default.
-    tracing::info!(
-        status = status.as_u16(),
-        model,
-        stream = meta.stream,
-        latency_ms,
-        "Forwarded chat completion"
-    );
+    let ttfb_ms = started_at.elapsed().as_millis() as u64;
+    let is_sse = is_event_stream(upstream_resp.headers());
 
     let mut builder = Response::builder().status(status);
     if let Some(resp_headers) = builder.headers_mut() {
@@ -125,10 +144,23 @@ pub async fn chat_completions(
         }
     }
 
-    // Wrap the upstream byte stream directly so Axum flushes SSE chunks live.
-    let stream = upstream_resp.bytes_stream();
+    // Wrap the upstream byte stream so SSE chunks flush live while we tap
+    // metadata (model, token usage, total duration, stream errors).
+    let telemetry_stream = TelemetryStream {
+        inner: Box::pin(upstream_resp.bytes_stream()),
+        collector: Some(UsageCollector::for_response(is_sse)),
+        started_at,
+        ttfb_ms,
+        status: status.as_u16(),
+        request_model,
+        stream: meta.stream,
+        telemetry: state.telemetry.clone(),
+        pricing: state.pricing.clone(),
+        recorded: false,
+    };
+
     builder
-        .body(Body::from_stream(stream))
+        .body(Body::from_stream(telemetry_stream))
         .unwrap_or_else(|err| {
             tracing::error!(error = %err, "Failed to build proxy response");
             error_response(
@@ -136,6 +168,147 @@ pub async fn chat_completions(
                 "Failed to build proxy response",
             )
         })
+}
+
+/// Pass-through byte stream that records token usage, cost, duration, and errors
+/// once the stream finishes, errors mid-flight, or is dropped (client disconnect).
+///
+/// Boxing the inner stream keeps `TelemetryStream` `Unpin` with zero `unsafe` code.
+struct TelemetryStream {
+    inner: Pin<Box<dyn Stream<Item = reqwest::Result<Bytes>> + Send>>,
+    collector: Option<UsageCollector>,
+    started_at: Instant,
+    ttfb_ms: u64,
+    status: u16,
+    request_model: Option<String>,
+    stream: bool,
+    telemetry: TelemetryStore,
+    pricing: Arc<PricingTable>,
+    recorded: bool,
+}
+
+impl TelemetryStream {
+    fn finalize(&mut self, error_kind: Option<&str>) {
+        if self.recorded {
+            return;
+        }
+        self.recorded = true;
+
+        let duration_ms = self.started_at.elapsed().as_millis() as u64;
+        let parsed = self
+            .collector
+            .take()
+            .map(UsageCollector::finish)
+            .unwrap_or_default();
+
+        // Prefer the client-requested model when present; fall back to the
+        // model reported in the response payload if the request omitted it.
+        let effective_model = self
+            .request_model
+            .clone()
+            .or_else(|| parsed.model.as_deref().map(truncate_for_log))
+            .unwrap_or_else(|| "unknown".to_string());
+
+        let (prompt_tokens, completion_tokens, total_tokens, estimated_cost_usd) =
+            match parsed.usage {
+                Some(usage) => {
+                    let cost = self.pricing.estimate_cost(
+                        &effective_model,
+                        usage.prompt_tokens,
+                        usage.completion_tokens,
+                    );
+                    (
+                        Some(usage.prompt_tokens),
+                        Some(usage.completion_tokens),
+                        Some(usage.total_tokens),
+                        cost,
+                    )
+                }
+                None => (None, None, None, None),
+            };
+
+        if let Some(kind) = error_kind {
+            tracing::warn!(
+                status = self.status,
+                model = %effective_model,
+                stream = self.stream,
+                ttfb_ms = self.ttfb_ms,
+                duration_ms,
+                error_kind = kind,
+                "Chat completion stream ended abnormally"
+            );
+        } else {
+            // Log metadata only; prompt and response bodies stay out of logs by default.
+            tracing::info!(
+                status = self.status,
+                model = %effective_model,
+                stream = self.stream,
+                ttfb_ms = self.ttfb_ms,
+                duration_ms,
+                total_tokens = ?total_tokens,
+                cost_usd = ?estimated_cost_usd,
+                "Forwarded chat completion"
+            );
+        }
+
+        record_telemetry(
+            &self.telemetry,
+            RequestLogEntry {
+                ts_ms: now_unix_ms(),
+                method: "POST".to_string(),
+                path: "/v1/chat/completions".to_string(),
+                model: effective_model,
+                stream: self.stream,
+                status: self.status,
+                ttfb_ms: self.ttfb_ms,
+                duration_ms,
+                prompt_tokens,
+                completion_tokens,
+                total_tokens,
+                estimated_cost_usd,
+                error_kind: error_kind.map(str::to_string),
+            },
+        );
+    }
+}
+
+impl Stream for TelemetryStream {
+    type Item = reqwest::Result<Bytes>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        match self.inner.as_mut().poll_next(cx) {
+            Poll::Ready(Some(Ok(chunk))) => {
+                if let Some(collector) = self.collector.as_mut() {
+                    collector.feed(&chunk);
+                }
+                Poll::Ready(Some(Ok(chunk)))
+            }
+            Poll::Ready(Some(Err(err))) => {
+                self.finalize(Some("upstream_stream_error"));
+                Poll::Ready(Some(Err(err)))
+            }
+            Poll::Ready(None) => {
+                self.finalize(None);
+                Poll::Ready(None)
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+impl Drop for TelemetryStream {
+    fn drop(&mut self) {
+        if !self.recorded {
+            self.finalize(Some("client_disconnected"));
+        }
+    }
+}
+
+/// Write telemetry without ever failing the client's HTTP response on DB errors.
+fn record_telemetry(telemetry: &TelemetryStore, entry: RequestLogEntry) {
+    if let Err(err) = telemetry.record(&entry) {
+        tracing::warn!(error = %err, "Failed to persist telemetry record");
+    }
 }
 
 /// Build the upstream chat-completions endpoint URL without duplicating `/v1`
@@ -161,6 +334,13 @@ fn truncate_for_log(value: &str) -> String {
     value.chars().take(MAX_LOG_MODEL_CHARS).collect()
 }
 
+fn is_event_stream(headers: &HeaderMap) -> bool {
+    headers
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.to_ascii_lowercase().contains("text/event-stream"))
+}
+
 /// Copy allowlisted upstream headers (plus `x-ratelimit-*`) onto the outgoing response.
 /// Uses `get_all` + `append` to preserve repeated header values.
 /// Adds `Cache-Control: no-cache` for SSE streams when the upstream omitted it,
@@ -178,12 +358,7 @@ fn copy_response_headers(source: &HeaderMap, target: &mut HeaderMap) {
         }
     }
 
-    let is_sse = source
-        .get(CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.to_ascii_lowercase().contains("text/event-stream"));
-
-    if is_sse && !target.contains_key(CACHE_CONTROL) {
+    if is_event_stream(source) && !target.contains_key(CACHE_CONTROL) {
         target.insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
     }
 }

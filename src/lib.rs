@@ -1,5 +1,8 @@
 pub mod config;
+pub mod pricing;
 pub mod proxy;
+pub mod telemetry;
+pub mod usage;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -10,17 +13,21 @@ use axum::{
     Json, Router,
 };
 use config::Config;
+use pricing::PricingTable;
 use serde::Serialize;
+use telemetry::TelemetryStore;
 
 /// Shared read-only state accessible to every Axum route handler.
 ///
-/// Both `Arc<Config>` and `reqwest::Client` are cheap to clone per request:
-/// `Arc` only bumps a reference count, and `reqwest::Client` manages its own
-/// internal connection pool behind an `Arc`.
+/// `Arc<Config>`, `Arc<PricingTable>`, `TelemetryStore`, and `reqwest::Client`
+/// are all cheap to clone per request (`Arc` bumps a refcount; `reqwest::Client`
+/// shares its connection pool behind an internal `Arc`).
 #[derive(Clone)]
 pub struct AppState {
     pub config: Arc<Config>,
     pub http_client: reqwest::Client,
+    pub telemetry: TelemetryStore,
+    pub pricing: Arc<PricingTable>,
 }
 
 #[derive(Serialize)]
@@ -39,11 +46,31 @@ async fn healthz(State(state): State<AppState>) -> Json<HealthResponse> {
     })
 }
 
-/// Build the Axum application router with shared state.
+/// Build the Axum application router using configured SQLite and pricing paths.
 ///
-/// Exposed from the library crate so both `src/main.rs` and integration tests
-/// in `tests/` exercise the exact same routes and HTTP client configuration.
+/// If the pricing file does not exist yet, logs a warning and starts with an
+/// empty table (costs recorded as `NULL`) so local mock testing stays effortless.
 pub fn build_app(config: Config) -> Result<Router, String> {
+    let telemetry = TelemetryStore::open(&config.db_path)?;
+    let pricing = if config.pricing_path.exists() {
+        PricingTable::load_from_path(&config.pricing_path)?
+    } else {
+        tracing::warn!(
+            path = %config.pricing_path.display(),
+            "Pricing file not found; continuing with empty pricing table"
+        );
+        PricingTable::default()
+    };
+    build_app_with_state(config, telemetry, pricing)
+}
+
+/// Build the Axum router with caller-supplied telemetry store and pricing table.
+/// Used by integration tests to run against an isolated in-memory SQLite DB.
+pub fn build_app_with_state(
+    config: Config,
+    telemetry: TelemetryStore,
+    pricing: PricingTable,
+) -> Result<Router, String> {
     let http_client = reqwest::Client::builder()
         // Set connect timeout and per-read idle timeout (not a total request timeout).
         // `read_timeout` resets on every received chunk, so active long SSE streams
@@ -59,6 +86,8 @@ pub fn build_app(config: Config) -> Result<Router, String> {
     let state = AppState {
         config: Arc::new(config),
         http_client,
+        telemetry,
+        pricing: Arc::new(pricing),
     };
 
     let router = Router::new()
