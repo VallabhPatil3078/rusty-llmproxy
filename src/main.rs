@@ -43,8 +43,22 @@ async fn main() {
         }
     };
 
-    if let Err(err) = axum::serve(listener, app).await {
+    if let Err(err) = axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await
+    {
         tracing::error!(error = %err, "HTTP server exited with error");
         std::process::exit(1);
     }
+}
+
+/// Wait for Ctrl+C so in-flight SSE responses can finish draining cleanly.
+async fn shutdown_signal() {
+    if let Err(err) = tokio::signal::ctrl_c().await {
+        tracing::warn!(error = %err, "Failed to install Ctrl+C signal handler");
+        // Keep serving instead of triggering immediate shutdown on signal setup failure.
+        std::future::pending::<()>().await;
+        return;
+    }
+    tracing::info!("Shutdown signal received; draining active connections");
 }
