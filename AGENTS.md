@@ -6,9 +6,8 @@ Keep this file concise (< 80 lines). Put multi-step runbooks in `.agents/skills/
 Local OpenAI-compatible LLM reverse proxy, secret firewall, and token cost debugger written in Rust.
 
 ## Stack & Layout
-- Rust 2021 edition, `tokio`, `axum` 0.8, `reqwest` 0.12 (stream), `rusqlite` 0.32 (bundled), `toml` 0.8, `clap` 4, `futures-core` 0.3, `serde`, `serde_json`, `tracing`, `dotenvy`
-- Planned: `regex` (redaction)
-- Modules: `src/main.rs` (CLI/boot), `src/lib.rs` (router/state), `src/config.rs` (env parsing), `src/proxy.rs` (SSE proxy), `src/usage.rs` (token parser), `src/pricing.rs` (cost table), `src/telemetry.rs` (SQLite writer)
+- Rust 2021 edition, `tokio`, `axum` 0.8, `reqwest` 0.12 (stream), `rusqlite` 0.32 (bundled), `toml` 0.8, `clap` 4, `futures-core` 0.3, `regex` 1, `serde`, `serde_json`, `tracing`, `dotenvy`
+- Modules: `src/main.rs` (CLI/boot), `src/lib.rs` (router/state), `src/config.rs` (env parsing), `src/proxy.rs` (SSE proxy), `src/firewall.rs` (redaction/block), `src/limiter.rs` (RPM limit), `src/usage.rs` (token parser), `src/pricing.rs` (cost table), `src/telemetry.rs` (SQLite writer)
 
 ## Coding Conventions
 - Write clear, beginner-friendly Rust: avoid clever macros or unnecessary lifetimes.
