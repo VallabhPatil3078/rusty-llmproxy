@@ -30,6 +30,11 @@ Expected results:
   - `healthz_endpoint_remains_ok`
   - `forwards_non_streaming_chat_completion_and_auth_header`
   - `streams_sse_chunks_in_real_time_without_buffering`
+  - `does_not_follow_upstream_redirects`
+  - `forwards_empty_and_malformed_request_bodies_raw`
+  - `preserves_retry_after_and_strips_hop_by_hop_headers`
+  - `preserves_upstream_cache_control_no_store_on_sse`
+  - `handles_mid_stream_upstream_disconnect_and_stays_healthy`
   - `preserves_upstream_error_status_and_body`
   - `returns_502_when_upstream_is_unreachable`
 
@@ -52,20 +57,26 @@ Never use real API keys in committed commands or logs. Use a synthetic key
    ```powershell
    curl.exe -s http://127.0.0.1:8080/healthz
    ```
-3. Verify unbuffered SSE streaming (note `-N` disables curl buffering):
+3. Verify unbuffered SSE streaming (note `-N` disables curl buffering; use a BOM-free temp file in PowerShell 5.1 to avoid quote stripping):
    ```powershell
-   curl.exe -N http://127.0.0.1:8080/v1/chat/completions `
-     -H "Content-Type: application/json" `
-     -H "Authorization: Bearer sk-test-fake-0000" `
-     -d '{"model":"llama3.2","stream":true,"messages":[{"role":"user","content":"Hi"}]}'
+   $smoke = "$env:TEMP\llmproxy-smoke.json"
+   try {
+     [System.IO.File]::WriteAllText($smoke, '{"model":"llama3.2","stream":true,"messages":[{"role":"user","content":"Hi"}]}')
+     curl.exe -N http://127.0.0.1:8080/v1/chat/completions `
+       -H "Content-Type: application/json" `
+       -H "Authorization: Bearer sk-test-fake-0000" `
+       --data-binary "@$smoke"
+   } finally {
+     Remove-Item $smoke -ErrorAction SilentlyContinue
+   }
    ```
    Confirm chunks appear incrementally and end with `data: [DONE]`.
 
 ## 3. Handler & Security Hygiene Check
 
-Before finishing, inspect `src/proxy.rs` and `src/lib.rs` to confirm:
+Before finishing, inspect `src/main.rs`, `src/lib.rs`, `src/config.rs`, and `src/proxy.rs` to confirm:
 - No `.unwrap()` or `.expect()` calls appear inside HTTP request handlers.
 - Request `Authorization` headers and prompt/response bodies are NOT logged.
-- `reqwest` client sets `connect_timeout` without a total request `timeout`
-  (which would interrupt long SSE streams).
+- `UPSTREAM_BASE_URL` rejects userinfo, query strings, and fragments so secrets cannot leak into startup logs or `GET /healthz`.
+- `reqwest` client sets `connect_timeout` and idle `read_timeout` without a total request `timeout`, and disables automatic redirects (`Policy::none()`).
 - Upstream error logging uses `err.without_url()` so query params cannot leak.

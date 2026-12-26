@@ -8,7 +8,7 @@ A lightweight local **LLM reverse proxy, secret firewall, and token cost debugge
 - `src/lib.rs`: Shared `AppState` (pooled `reqwest::Client`) and `build_app()` router (`GET /healthz`, `POST /v1/chat/completions`)
 - `src/proxy.rs`: Pass-through `POST /v1/chat/completions` forwarding with live SSE streaming and metadata-only logging
 - `src/config.rs`: Validated environment configuration + unit tests
-- `tests/proxy_integration.rs`: Local mock upstream integration tests (non-streaming, real-time SSE, error passthrough, unreachable `502`)
+- `tests/proxy_integration.rs`: Local mock upstream integration tests (non-streaming, real-time SSE, no-redirect `Location`, `Retry-After`/hop-by-hop headers, `no-store`, empty/malformed bodies, disconnect recovery, error passthrough, unreachable `502`)
 - `.agents/skills/proxy-verify/SKILL.md`: Verification runbook for proxy changes
 - `AGENTS.md`: Concise project rules for agentic CLI coding
 - `pricing.toml`: Editable placeholder model pricing table
