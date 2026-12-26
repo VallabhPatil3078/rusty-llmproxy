@@ -6,7 +6,8 @@ use std::net::SocketAddr;
 pub struct Config {
     /// Local address where the proxy listens for incoming HTTP requests.
     pub bind_addr: SocketAddr,
-    /// Base URL of the upstream OpenAI-compatible API (no trailing slash).
+    /// Validated base URL of the upstream OpenAI-compatible API (no trailing slash,
+    /// no embedded credentials, no query string, no fragment).
     pub upstream_base_url: String,
 }
 
@@ -20,18 +21,43 @@ impl Config {
     }
 
     /// Parse and validate raw configuration strings (pure helper, easy to unit test).
+    ///
+    /// Rejects userinfo (`user:pass@`), query strings (`?api_key=...`), and fragments
+    /// so secrets cannot leak into startup logs, `/healthz`, or malformed request URLs.
+    /// Error messages intentionally avoid echoing the raw `UPSTREAM_BASE_URL` value.
     pub fn parse_values(raw_addr: &str, raw_upstream: &str) -> Result<Self, String> {
         let bind_addr = raw_addr
             .parse::<SocketAddr>()
             .map_err(|err| format!("Invalid PROXY_BIND_ADDR '{raw_addr}': {err}"))?;
 
-        let upstream_base_url = raw_upstream.trim_end_matches('/').to_string();
+        let parsed = reqwest::Url::parse(raw_upstream.trim())
+            .map_err(|_| "Invalid UPSTREAM_BASE_URL: could not parse as a URL".to_string())?;
 
-        if !upstream_base_url.starts_with("http://") && !upstream_base_url.starts_with("https://") {
-            return Err(format!(
-                "Invalid UPSTREAM_BASE_URL '{upstream_base_url}': must start with http:// or https://"
-            ));
+        if parsed.scheme() != "http" && parsed.scheme() != "https" {
+            return Err(
+                "Invalid UPSTREAM_BASE_URL: scheme must be http:// or https://".to_string(),
+            );
         }
+
+        if parsed.host_str().is_none_or(str::is_empty) {
+            return Err("Invalid UPSTREAM_BASE_URL: host must not be empty".to_string());
+        }
+
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            return Err(
+                "Invalid UPSTREAM_BASE_URL: must not contain embedded credentials".to_string(),
+            );
+        }
+
+        if parsed.query().is_some() {
+            return Err("Invalid UPSTREAM_BASE_URL: must not contain a query string".to_string());
+        }
+
+        if parsed.fragment().is_some() {
+            return Err("Invalid UPSTREAM_BASE_URL: must not contain a fragment".to_string());
+        }
+
+        let upstream_base_url = parsed.as_str().trim_end_matches('/').to_string();
 
         Ok(Self {
             bind_addr,
@@ -50,6 +76,16 @@ mod tests {
             .expect("valid config should parse");
         assert_eq!(cfg.bind_addr.port(), 8080);
         assert_eq!(cfg.upstream_base_url, "http://127.0.0.1:9090");
+
+        let cfg_with_path = Config::parse_values(
+            "127.0.0.1:8080",
+            "https://generativelanguage.googleapis.com/v1beta/openai/",
+        )
+        .expect("valid config with path prefix should parse");
+        assert_eq!(
+            cfg_with_path.upstream_base_url,
+            "https://generativelanguage.googleapis.com/v1beta/openai"
+        );
     }
 
     #[test]
@@ -57,6 +93,46 @@ mod tests {
         let err = Config::parse_values("127.0.0.1:8080", "ftp://example.com")
             .expect_err("non-http scheme must be rejected");
         assert!(err.contains("UPSTREAM_BASE_URL"));
+    }
+
+    #[test]
+    fn rejects_empty_host_and_malformed_urls() {
+        for bad in ["http://", "https://", "http://127.0.0.1:99999", "not-a-url"] {
+            let err = Config::parse_values("127.0.0.1:8080", bad)
+                .expect_err("malformed upstream URL must be rejected");
+            assert!(err.contains("UPSTREAM_BASE_URL"));
+        }
+    }
+
+    #[test]
+    fn normalizes_uppercase_scheme_and_ipv6_hosts() {
+        let upper = Config::parse_values("127.0.0.1:8080", "HTTP://EXAMPLE.COM:8080/v1///")
+            .expect("uppercase scheme should normalize");
+        assert_eq!(upper.upstream_base_url, "http://example.com:8080/v1");
+
+        let ipv6 = Config::parse_values("127.0.0.1:8080", "http://[::1]:9090/")
+            .expect("IPv6 host should parse");
+        assert_eq!(ipv6.upstream_base_url, "http://[::1]:9090");
+    }
+
+    #[test]
+    fn rejects_credentials_query_and_fragment_without_leaking_secrets() {
+        for bad in [
+            "http://fakeuser@127.0.0.1:9090",
+            "http://:fakepass@127.0.0.1:9090",
+            "http://fakeuser:fakepass@127.0.0.1:9090",
+            "http://127.0.0.1:9090?api_key=sk-test-fake-0000",
+            "http://127.0.0.1:9090?",
+            "http://127.0.0.1:9090#secret",
+            "http://127.0.0.1:9090#",
+        ] {
+            let err = Config::parse_values("127.0.0.1:8080", bad)
+                .expect_err("unsafe upstream URL must be rejected");
+            assert!(!err.contains("fakepass"), "leaked password for {bad}");
+            assert!(!err.contains("fakeuser"), "leaked username for {bad}");
+            assert!(!err.contains("sk-test-fake-0000"), "leaked key for {bad}");
+            assert!(!err.contains("secret"), "leaked fragment for {bad}");
+        }
     }
 
     #[test]
