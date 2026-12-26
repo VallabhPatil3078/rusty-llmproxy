@@ -6,9 +6,9 @@ Keep this file concise (< 80 lines). Put multi-step runbooks in `.agents/skills/
 Local OpenAI-compatible LLM reverse proxy, secret firewall, and token cost debugger written in Rust.
 
 ## Stack & Layout
-- Rust 2021 edition, `tokio`, `axum` 0.8, `serde`, `serde_json`, `tracing`, `dotenvy`
-- Planned: `reqwest` (streaming), `rusqlite` (telemetry), `regex` (redaction), `clap` (CLI)
-- Modules: `src/main.rs` (boot/routes), `src/config.rs` (env parsing)
+- Rust 2021 edition, `tokio`, `axum` 0.8, `reqwest` 0.12 (stream), `serde`, `serde_json`, `tracing`, `dotenvy`
+- Planned: `rusqlite` (telemetry), `regex` (redaction), `clap` (CLI)
+- Modules: `src/main.rs` (boot), `src/lib.rs` (router/state), `src/config.rs` (env parsing), `src/proxy.rs` (SSE proxy)
 
 ## Coding Conventions
 - Write clear, beginner-friendly Rust: avoid clever macros or unnecessary lifetimes.
@@ -18,7 +18,7 @@ Local OpenAI-compatible LLM reverse proxy, secret firewall, and token cost debug
 
 ## Testing & Verification
 - Prefer local mock upstream servers inside `tests/` — never require paid API keys to run tests.
-- After code changes, run:
+- After code changes, run (see `.agents/skills/proxy-verify/SKILL.md` for proxy changes):
   - `cargo test`
   - `cargo clippy --all-targets -- -D warnings`
   - `cargo fmt --check`
