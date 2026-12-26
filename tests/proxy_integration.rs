@@ -314,8 +314,11 @@ async fn streams_sse_chunks_in_real_time_without_buffering() {
     assert!(rest.contains(" world"), "missing second delta: {rest}");
     assert!(rest.contains("[DONE]"), "missing [DONE] marker: {rest}");
 
+    // Join the mock upstream task so any assertion panic inside it surfaces here.
+    upstream_task
+        .await
+        .expect("mock SSE upstream task panicked");
     proxy_task.abort();
-    upstream_task.abort();
 }
 
 #[tokio::test]
@@ -384,5 +387,296 @@ async fn returns_502_when_upstream_is_unreachable() {
     let body: Value = serde_json::from_slice(&bytes).expect("parse 502 error JSON");
     assert_eq!(body["error"]["type"], "proxy_error");
 
+    proxy_task.abort();
+}
+
+#[tokio::test]
+async fn does_not_follow_upstream_redirects() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let hit_count = Arc::new(AtomicUsize::new(0));
+    let mock_upstream = Router::new()
+        .route(
+            "/v1/chat/completions",
+            post({
+                let hit_count = hit_count.clone();
+                move || async move {
+                    hit_count.fetch_add(1, Ordering::SeqCst);
+                    (
+                        StatusCode::TEMPORARY_REDIRECT,
+                        [("location", "/redirected")],
+                    )
+                        .into_response()
+                }
+            }),
+        )
+        .route(
+            "/redirected",
+            post({
+                let hit_count = hit_count.clone();
+                move || async move {
+                    hit_count.fetch_add(1, Ordering::SeqCst);
+                    (StatusCode::OK, "should never be reached").into_response()
+                }
+            }),
+        );
+
+    let (upstream_addr, upstream_task) = spawn_router(mock_upstream).await;
+    let (proxy_addr, proxy_task) = spawn_proxy(format!("http://{upstream_addr}")).await;
+
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("build test client");
+    let req_bytes =
+        serde_json::to_vec(&json!({ "model": "mock-model", "messages": [] })).expect("serialize");
+    let resp = client
+        .post(format!("http://{proxy_addr}/v1/chat/completions"))
+        .header(CONTENT_TYPE, "application/json")
+        .body(req_bytes)
+        .send()
+        .await
+        .expect("proxy should return 307 without following");
+
+    assert_eq!(resp.status(), StatusCode::TEMPORARY_REDIRECT);
+    assert_eq!(
+        resp.headers().get("location").and_then(|v| v.to_str().ok()),
+        Some("/redirected")
+    );
+    assert_eq!(hit_count.load(Ordering::SeqCst), 1);
+
+    proxy_task.abort();
+    upstream_task.abort();
+}
+
+#[tokio::test]
+async fn forwards_empty_and_malformed_request_bodies_raw() {
+    use std::sync::Arc;
+    use tokio::sync::Mutex;
+
+    let seen = Arc::new(Mutex::new(Vec::<(String, Vec<u8>)>::new()));
+    let mock_upstream = Router::new().route(
+        "/v1/chat/completions",
+        post({
+            let seen = seen.clone();
+            move |headers: HeaderMap, body: Bytes| async move {
+                let ct = headers
+                    .get(CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_string();
+                seen.lock().await.push((ct, body.to_vec()));
+                (StatusCode::BAD_REQUEST, Json(json!({"error": "bad json"}))).into_response()
+            }
+        }),
+    );
+
+    let (upstream_addr, upstream_task) = spawn_router(mock_upstream).await;
+    let (proxy_addr, proxy_task) = spawn_proxy(format!("http://{upstream_addr}")).await;
+
+    let client = reqwest::Client::new();
+
+    // Case 1: Empty body with no Content-Type -> proxy defaults to application/json.
+    let resp_empty = client
+        .post(format!("http://{proxy_addr}/v1/chat/completions"))
+        .send()
+        .await
+        .expect("empty request should forward");
+    assert_eq!(resp_empty.status(), StatusCode::BAD_REQUEST);
+
+    // Case 2: Malformed JSON -> forwarded verbatim so upstream validates it.
+    let malformed = b"{broken json".to_vec();
+    let resp_bad = client
+        .post(format!("http://{proxy_addr}/v1/chat/completions"))
+        .header(CONTENT_TYPE, "application/json")
+        .body(malformed.clone())
+        .send()
+        .await
+        .expect("malformed request should forward");
+    assert_eq!(resp_bad.status(), StatusCode::BAD_REQUEST);
+
+    let recorded = seen.lock().await;
+    assert_eq!(recorded.len(), 2);
+    assert_eq!(recorded[0].0, "application/json");
+    assert!(recorded[0].1.is_empty());
+    assert_eq!(recorded[1].0, "application/json");
+    assert_eq!(recorded[1].1, malformed);
+
+    proxy_task.abort();
+    upstream_task.abort();
+}
+
+#[tokio::test]
+async fn preserves_retry_after_and_strips_hop_by_hop_headers() {
+    let mock_upstream = Router::new().route(
+        "/v1/chat/completions",
+        post(|| async move {
+            let mut resp = (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(json!({"error": {"message": "slow down", "type": "rate_limit_error"}})),
+            )
+                .into_response();
+            let headers = resp.headers_mut();
+            headers.insert("retry-after", HeaderValue::from_static("42"));
+            headers.insert("x-ratelimit-remaining", HeaderValue::from_static("0"));
+            headers.insert("keep-alive", HeaderValue::from_static("timeout=5"));
+            headers.insert("upgrade", HeaderValue::from_static("h2c"));
+            resp
+        }),
+    );
+
+    let (upstream_addr, upstream_task) = spawn_router(mock_upstream).await;
+    let (proxy_addr, proxy_task) = spawn_proxy(format!("http://{upstream_addr}")).await;
+
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(format!("http://{proxy_addr}/v1/chat/completions"))
+        .header(CONTENT_TYPE, "application/json")
+        .body(b"{}".to_vec())
+        .send()
+        .await
+        .expect("proxy should forward 429");
+
+    assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        resp.headers()
+            .get("retry-after")
+            .and_then(|v| v.to_str().ok()),
+        Some("42")
+    );
+    assert_eq!(
+        resp.headers()
+            .get("x-ratelimit-remaining")
+            .and_then(|v| v.to_str().ok()),
+        Some("0")
+    );
+    assert!(!resp.headers().contains_key("keep-alive"));
+    assert!(!resp.headers().contains_key("upgrade"));
+
+    proxy_task.abort();
+    upstream_task.abort();
+}
+
+#[tokio::test]
+async fn preserves_upstream_cache_control_no_store_on_sse() {
+    let upstream_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock SSE upstream");
+    let upstream_addr = upstream_listener.local_addr().expect("upstream local addr");
+
+    let upstream_task = tokio::spawn(async move {
+        let (mut socket, _) = upstream_listener.accept().await.expect("accept connection");
+        let _ = read_http_request(&mut socket).await;
+        let headers = concat!(
+            "HTTP/1.1 200 OK\r\n",
+            "Content-Type: text/event-stream; charset=utf-8\r\n",
+            "Cache-Control: no-store\r\n",
+            "Transfer-Encoding: chunked\r\n",
+            "Connection: close\r\n",
+            "\r\n"
+        );
+        socket
+            .write_all(headers.as_bytes())
+            .await
+            .expect("write headers");
+        write_http_chunk(&mut socket, "data: [DONE]\n\n").await;
+        socket
+            .write_all(b"0\r\n\r\n")
+            .await
+            .expect("write terminator");
+        socket.flush().await.expect("flush terminator");
+    });
+
+    let (proxy_addr, proxy_task) = spawn_proxy(format!("http://{upstream_addr}")).await;
+    let client = reqwest::Client::new();
+    let mut resp = client
+        .post(format!("http://{proxy_addr}/v1/chat/completions"))
+        .header(CONTENT_TYPE, "application/json")
+        .body(b"{}".to_vec())
+        .send()
+        .await
+        .expect("SSE request should succeed");
+
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers()
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    let mut body = String::new();
+    while let Some(chunk) = resp.chunk().await.expect("read SSE chunk") {
+        body.push_str(&String::from_utf8_lossy(&chunk));
+    }
+    assert!(body.contains("[DONE]"));
+
+    upstream_task.await.expect("mock SSE task panicked");
+    proxy_task.abort();
+}
+
+#[tokio::test]
+async fn handles_mid_stream_upstream_disconnect_and_stays_healthy() {
+    let upstream_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock disconnect upstream");
+    let upstream_addr = upstream_listener.local_addr().expect("upstream local addr");
+
+    let upstream_task = tokio::spawn(async move {
+        let (mut socket, _) = upstream_listener.accept().await.expect("accept connection");
+        let _ = read_http_request(&mut socket).await;
+        let headers = concat!(
+            "HTTP/1.1 200 OK\r\n",
+            "Content-Type: text/event-stream\r\n",
+            "Transfer-Encoding: chunked\r\n",
+            "Connection: close\r\n",
+            "\r\n"
+        );
+        socket
+            .write_all(headers.as_bytes())
+            .await
+            .expect("write headers");
+        write_http_chunk(&mut socket, "data: partial\n\n").await;
+        // Close abruptly without writing the terminating `0\r\n\r\n` chunk.
+        drop(socket);
+    });
+
+    let (proxy_addr, proxy_task) = spawn_proxy(format!("http://{upstream_addr}")).await;
+    let client = reqwest::Client::new();
+    let mut resp = client
+        .post(format!("http://{proxy_addr}/v1/chat/completions"))
+        .header(CONTENT_TYPE, "application/json")
+        .body(b"{}".to_vec())
+        .send()
+        .await
+        .expect("initial SSE headers should arrive");
+
+    assert_eq!(resp.status(), StatusCode::OK);
+    let mut saw_error = false;
+    loop {
+        match timeout(Duration::from_secs(3), resp.chunk())
+            .await
+            .expect("stream should terminate rather than hang")
+        {
+            Ok(Some(_)) => continue,
+            Ok(None) => break,
+            Err(_) => {
+                saw_error = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        saw_error,
+        "truncated chunked SSE stream should surface a read error"
+    );
+
+    // Proxy must stay healthy after an upstream disconnect.
+    let health = reqwest::get(format!("http://{proxy_addr}/healthz"))
+        .await
+        .expect("proxy should remain healthy");
+    assert_eq!(health.status(), StatusCode::OK);
+
+    upstream_task.await.expect("mock disconnect task panicked");
     proxy_task.abort();
 }
