@@ -58,14 +58,63 @@ async fn dashboard_serves_self_contained_html_with_security_headers() {
         .and_then(|v| v.to_str().ok())
         .expect("CSP header present");
     assert!(csp.contains("default-src 'none'"));
+    assert!(csp.contains("img-src 'self'"));
     assert!(csp.contains("frame-ancestors 'none'"));
 
     let html = String::from_utf8(resp.bytes().await.expect("bytes").to_vec()).expect("utf8");
     assert!(html.contains("rusty-llmproxy"));
+    assert!(html.contains("open-flow"));
     assert!(
         !html.contains("innerHTML"),
         "dashboard must not use innerHTML"
     );
+
+    task.abort();
+}
+
+#[tokio::test]
+async fn flow_viewer_and_embedded_png_serve_with_security_headers() {
+    let cfg = Config::parse_values("127.0.0.1:0", "http://127.0.0.1:9090").expect("config");
+    let store = TelemetryStore::open_in_memory().expect("db");
+    let app = build_app_with_state(cfg, store, PricingTable::default()).expect("app");
+    let (addr, task) = spawn_router(app).await;
+
+    let html_resp = reqwest::get(format!("http://{addr}/flow"))
+        .await
+        .expect("GET /flow");
+    assert_eq!(html_resp.status(), StatusCode::OK);
+    let csp = html_resp
+        .headers()
+        .get("content-security-policy")
+        .and_then(|v| v.to_str().ok())
+        .expect("CSP header");
+    assert!(csp.contains("img-src 'self'"));
+    let html = String::from_utf8(html_resp.bytes().await.expect("bytes").to_vec()).expect("utf8");
+    assert!(html.contains("zoom-in"));
+    assert!(html.contains("zoom-out"));
+    assert!(html.contains("pointerdown"));
+    assert!(!html.contains("innerHTML"));
+
+    let png_resp = reqwest::get(format!("http://{addr}/flow.png"))
+        .await
+        .expect("GET /flow.png");
+    assert_eq!(png_resp.status(), StatusCode::OK);
+    assert_eq!(
+        png_resp
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("image/png")
+    );
+    assert_eq!(
+        png_resp
+            .headers()
+            .get("x-content-type-options")
+            .and_then(|v| v.to_str().ok()),
+        Some("nosniff")
+    );
+    let png_bytes = png_resp.bytes().await.expect("png bytes");
+    assert!(png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
 
     task.abort();
 }
