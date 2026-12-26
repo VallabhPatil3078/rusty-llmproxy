@@ -1,12 +1,55 @@
-use rusty_llmproxy::{build_app, config::Config};
+use std::path::PathBuf;
+
+use clap::{Parser, Subcommand};
+use rusty_llmproxy::{
+    build_app,
+    config::Config,
+    telemetry::{StatsSummary, TelemetryStore},
+};
 use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
+
+#[derive(Parser)]
+#[command(
+    name = "rusty-llmproxy",
+    about = "Local OpenAI-compatible LLM reverse proxy, secret firewall, and token cost debugger"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Start the HTTP proxy server (default when no subcommand is given)
+    Serve,
+    /// Show aggregated token usage, estimated costs, and recent requests
+    Stats {
+        /// Path to the SQLite telemetry database (defaults to DB_PATH or rusty-llmproxy.db)
+        #[arg(long)]
+        db: Option<PathBuf>,
+        /// Number of recent requests to display
+        #[arg(long, default_value_t = 10)]
+        recent: usize,
+        /// Emit stats as JSON instead of a formatted table
+        #[arg(long)]
+        json: bool,
+    },
+}
 
 #[tokio::main]
 async fn main() {
     // Load `.env` if present; silently ignore when missing.
     dotenvy::dotenv().ok();
 
+    let cli = Cli::parse();
+    match cli.command.unwrap_or(Command::Serve) {
+        Command::Serve => run_server().await,
+        Command::Stats { db, recent, json } => run_stats(db, recent, json),
+    }
+}
+
+async fn run_server() {
     // Initialize structured logging controlled by RUST_LOG.
     let env_filter =
         EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("rusty_llmproxy=info"));
@@ -24,6 +67,8 @@ async fn main() {
     tracing::info!(
         %bind_addr,
         upstream = %config.upstream_base_url,
+        db_path = %config.db_path.display(),
+        pricing_path = %config.pricing_path.display(),
         "Starting rusty-llmproxy"
     );
 
@@ -50,6 +95,126 @@ async fn main() {
         tracing::error!(error = %err, "HTTP server exited with error");
         std::process::exit(1);
     }
+}
+
+fn run_stats(db_override: Option<PathBuf>, recent: usize, as_json: bool) {
+    let db_path = db_override
+        .or_else(|| std::env::var("DB_PATH").ok().map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from("rusty-llmproxy.db"));
+
+    if !db_path.exists() {
+        if as_json {
+            let empty = serde_json::to_string_pretty(&StatsSummary::default())
+                .unwrap_or_else(|_| "{}".to_string());
+            println!("{empty}");
+        } else {
+            println!(
+                "No telemetry database found at '{}'. Start the proxy and send a request first.",
+                db_path.display()
+            );
+        }
+        return;
+    }
+
+    let store = match TelemetryStore::open_read_only(&db_path) {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!("Error: {err}");
+            std::process::exit(1);
+        }
+    };
+
+    let stats = match store.summary(recent) {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!("Error: {err}");
+            std::process::exit(1);
+        }
+    };
+
+    if as_json {
+        match serde_json::to_string_pretty(&stats) {
+            Ok(out) => println!("{out}"),
+            Err(err) => {
+                eprintln!("Error: failed to serialize stats JSON: {err}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+
+    println!("rusty-llmproxy stats ({})", db_path.display());
+    println!("==========================================");
+    println!(
+        "Requests: {} (errors: {})",
+        stats.total_requests, stats.error_requests
+    );
+    println!(
+        "Tokens:   {} total ({} prompt, {} completion)",
+        stats.total_tokens, stats.prompt_tokens, stats.completion_tokens
+    );
+    println!("Cost:     ${:.6} (estimated USD)", stats.total_cost_usd);
+    println!(
+        "Latency:  avg TTFB {:.1} ms | avg total {:.1} ms",
+        stats.avg_ttfb_ms, stats.avg_duration_ms
+    );
+
+    if !stats.by_model.is_empty() {
+        println!("\nBy Model:");
+        println!(
+            "  {:<28} {:>8} {:>12} {:>12}",
+            "MODEL", "REQS", "TOKENS", "COST (USD)"
+        );
+        for m in &stats.by_model {
+            println!(
+                "  {:<28} {:>8} {:>12} {:>12.6}",
+                truncate_display(&m.model, 28),
+                m.requests,
+                m.total_tokens,
+                m.total_cost_usd
+            );
+        }
+    }
+
+    if !stats.recent.is_empty() {
+        println!("\nRecent Requests:");
+        println!(
+            "  {:<19} {:<20} {:>6} {:>7} {:>8} {:>10}  COST / ERROR",
+            "TIMESTAMP (UTC)", "MODEL", "STATUS", "STREAM", "TOT MS", "TOKENS"
+        );
+        for r in &stats.recent {
+            let tokens = r
+                .total_tokens
+                .map_or_else(|| "-".to_string(), |t| t.to_string());
+            let tail = match (&r.error_kind, r.estimated_cost_usd) {
+                (Some(err), Some(cost)) => format!("${cost:.6} ({err})"),
+                (Some(err), None) => err.clone(),
+                (None, Some(cost)) => format!("${cost:.6}"),
+                (None, None) => "-".to_string(),
+            };
+            println!(
+                "  {:<19} {:<20} {:>6} {:>7} {:>8} {:>10}  {}",
+                r.timestamp_utc,
+                truncate_display(&r.model, 20),
+                r.status,
+                if r.stream { "yes" } else { "no" },
+                r.duration_ms,
+                tokens,
+                tail
+            );
+        }
+    }
+}
+
+fn truncate_display(value: &str, max_chars: usize) -> String {
+    let count = value.chars().count();
+    if count <= max_chars {
+        return value.to_string();
+    }
+    let keep = max_chars.saturating_sub(1);
+    let mut s: String = value.chars().take(keep).collect();
+    s.push('…');
+    s
 }
 
 /// Wait for Ctrl+C so in-flight SSE responses can finish draining cleanly.
