@@ -4,6 +4,7 @@ A lightweight local **LLM reverse proxy, secret firewall, exact-match cache, and
 
 ## Architecture Flow
 ![rusty-llmproxy architecture flow](./Flow.png)
+*(For interactive zoom, scroll, and drag-to-pan locally, open `http://127.0.0.1:8080/flow` or click **Architecture Flow** inside `http://127.0.0.1:8080/dashboard`.)*
 
 ## Features
 - **Real-time SSE pass-through proxy** (`POST /v1/chat/completions`) with zero buffering, safe `Location` handling on `3xx` redirects (no auto-follow POST replay), idle `read_timeout`, and graceful Ctrl+C shutdown.
