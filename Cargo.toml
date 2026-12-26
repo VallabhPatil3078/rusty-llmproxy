@@ -40,6 +40,9 @@ futures-core = "0.3"
 # Linear-time regex engine for secret/PII redaction and blocking (ReDoS-safe)
 regex = "1"
 
+# SHA-256 hashing for exact-match cache keys (avoids holding raw prompts as map keys)
+sha2 = "0.10"
+
 [dev-dependencies]
 # Extra Tokio helpers (TCP writes + timeouts) for the mock SSE server in tests/
 tokio = { version = "1", features = ["io-util", "time"] }
