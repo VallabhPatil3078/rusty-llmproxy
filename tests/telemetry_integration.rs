@@ -327,6 +327,7 @@ fn stats_cli_outputs_json_and_table_and_handles_missing_db() {
             total_tokens: Some(1500),
             estimated_cost_usd: Some(0.00045),
             error_kind: None,
+            redactions: 0,
         })
         .expect("seed row");
     drop(store);
@@ -484,6 +485,7 @@ fn stats_cli_handles_recent_zero_missing_json_and_corrupt_db() {
             total_tokens: Some(15),
             estimated_cost_usd: Some(0.0000045),
             error_kind: None,
+            redactions: 0,
         })
         .expect("seed row");
     drop(store);
