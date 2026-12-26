@@ -211,6 +211,9 @@ async fn enforces_daily_budget_cap_and_returns_429() {
             estimated_cost_usd: Some(0.50),
             error_kind: None,
             redactions: 0,
+            cache_hit: false,
+            request_body: None,
+            response_body: None,
         })
         .expect("seed today's spend");
 
