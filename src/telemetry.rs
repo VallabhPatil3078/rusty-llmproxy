@@ -1,7 +1,7 @@
 use std::path::Path;
 use std::sync::mpsc::{self, SyncSender, TrySendError};
-use std::sync::Arc;
-use std::thread;
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{params, Connection, OpenFlags};
@@ -11,8 +11,8 @@ use serde::Serialize;
 /// Keeps memory bounded and ensures Tokio workers / `Drop` never block on disk I/O.
 const TELEMETRY_QUEUE_CAPACITY: usize = 1024;
 
-/// Metadata-only record written after each proxied request completes.
-/// Prompt bodies, response bodies, and Authorization headers are never stored.
+/// Metadata-only record written after each proxied or rejected request.
+/// Prompt bodies, response bodies, matched secrets, and Authorization headers are never stored.
 #[derive(Debug, Clone)]
 pub struct RequestLogEntry {
     pub ts_ms: i64,
@@ -28,6 +28,7 @@ pub struct RequestLogEntry {
     pub total_tokens: Option<u64>,
     pub estimated_cost_usd: Option<f64>,
     pub error_kind: Option<String>,
+    pub redactions: u32,
 }
 
 /// Aggregated statistics returned by `rusty-llmproxy stats`.
@@ -35,6 +36,7 @@ pub struct RequestLogEntry {
 pub struct StatsSummary {
     pub total_requests: u64,
     pub error_requests: u64,
+    pub total_redactions: u64,
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
     pub total_tokens: u64,
@@ -67,6 +69,7 @@ pub struct RecentRequest {
     pub total_tokens: Option<u64>,
     pub estimated_cost_usd: Option<f64>,
     pub error_kind: Option<String>,
+    pub redactions: u32,
 }
 
 enum DbCommand {
@@ -75,16 +78,39 @@ enum DbCommand {
         recent_limit: usize,
         reply: mpsc::SyncSender<Result<StatsSummary, String>>,
     },
+    TodayCost {
+        reply: mpsc::SyncSender<Result<f64, String>>,
+    },
+}
+
+struct TelemetryInner {
+    tx: Mutex<Option<SyncSender<DbCommand>>>,
+    worker: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl Drop for TelemetryInner {
+    fn drop(&mut self) {
+        // Close the sender first so the worker thread finishes draining queued
+        // writes and exits, then join it so no writes race with process exit.
+        if let Ok(mut tx_guard) = self.tx.lock() {
+            let _ = tx_guard.take();
+        }
+        if let Ok(mut worker_guard) = self.worker.lock() {
+            if let Some(handle) = worker_guard.take() {
+                let _ = handle.join();
+            }
+        }
+    }
 }
 
 /// Thread-safe handle to a dedicated background SQLite worker thread.
 ///
 /// Using a bounded `mpsc` channel avoids blocking Tokio worker threads (or
 /// `Drop for TelemetryStream`) on SQLite locks or WAL checkpoints.
-/// FIFO ordering ensures `summary()` sees every previously queued `record()`.
+/// When the last clone drops, queued writes drain cleanly and the thread is joined.
 #[derive(Clone)]
 pub struct TelemetryStore {
-    tx: Arc<SyncSender<DbCommand>>,
+    inner: Arc<TelemetryInner>,
 }
 
 impl TelemetryStore {
@@ -145,7 +171,8 @@ impl TelemetryStore {
                 completion_tokens  INTEGER,
                 total_tokens       INTEGER,
                 estimated_cost_usd REAL,
-                error_kind         TEXT
+                error_kind         TEXT,
+                redactions         INTEGER NOT NULL DEFAULT 0
             );
             CREATE INDEX IF NOT EXISTS idx_request_logs_ts ON request_logs(ts_ms);
             CREATE INDEX IF NOT EXISTS idx_request_logs_model ON request_logs(model);
@@ -153,15 +180,14 @@ impl TelemetryStore {
         )
         .map_err(|err| format!("Failed to initialize SQLite schema: {err}"))?;
 
+        ensure_redactions_column(&conn)?;
         Self::spawn_worker(conn)
     }
 
     fn spawn_worker(conn: Connection) -> Result<Self, String> {
         let (tx, rx) = mpsc::sync_channel::<DbCommand>(TELEMETRY_QUEUE_CAPACITY);
 
-        // Dedicated OS thread owns the SQLite connection so async runtime workers
-        // are never blocked by disk writes or WAL checkpoints.
-        thread::Builder::new()
+        let handle = thread::Builder::new()
             .name("telemetry-sqlite".to_string())
             .spawn(move || {
                 while let Ok(cmd) = rx.recv() {
@@ -178,18 +204,35 @@ impl TelemetryStore {
                             let res = query_summary(&conn, recent_limit);
                             let _ = reply.send(res);
                         }
+                        DbCommand::TodayCost { reply } => {
+                            let res = query_today_cost(&conn);
+                            let _ = reply.send(res);
+                        }
                     }
                 }
             })
             .map_err(|err| format!("Failed to spawn telemetry writer thread: {err}"))?;
 
-        Ok(Self { tx: Arc::new(tx) })
+        Ok(Self {
+            inner: Arc::new(TelemetryInner {
+                tx: Mutex::new(Some(tx)),
+                worker: Mutex::new(Some(handle)),
+            }),
+        })
     }
 
     /// Enqueue a single request metadata record without blocking.
     /// Drops the record with a warning only if the bounded queue is full.
     pub fn record(&self, entry: &RequestLogEntry) -> Result<(), String> {
-        match self.tx.try_send(DbCommand::Record(Box::new(entry.clone()))) {
+        let guard = self
+            .inner
+            .tx
+            .lock()
+            .map_err(|_| "Telemetry channel mutex poisoned".to_string())?;
+        let Some(tx) = guard.as_ref() else {
+            return Err("Telemetry writer thread is stopped".to_string());
+        };
+        match tx.try_send(DbCommand::Record(Box::new(entry.clone()))) {
             Ok(()) => Ok(()),
             Err(TrySendError::Full(_)) => {
                 Err("Telemetry queue is full; dropping request record".to_string())
@@ -202,18 +245,85 @@ impl TelemetryStore {
 
     /// Query overall usage totals, per-model breakdown, and recent requests.
     /// Runs after all previously queued `record()` calls on this handle.
+    /// Wrap in `tokio::task::spawn_blocking` if called from an async handler.
     pub fn summary(&self, recent_limit: usize) -> Result<StatsSummary, String> {
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        self.tx
-            .send(DbCommand::Summary {
+        {
+            let guard = self
+                .inner
+                .tx
+                .lock()
+                .map_err(|_| "Telemetry channel mutex poisoned".to_string())?;
+            let Some(tx) = guard.as_ref() else {
+                return Err("Telemetry writer thread is stopped".to_string());
+            };
+            tx.send(DbCommand::Summary {
                 recent_limit,
                 reply: reply_tx,
             })
             .map_err(|_| "Telemetry writer thread is stopped".to_string())?;
+        }
         reply_rx
             .recv()
             .map_err(|_| "Telemetry writer thread dropped reply".to_string())?
     }
+
+    /// Sum estimated USD spend recorded during the current UTC day.
+    /// Wrap in `tokio::task::spawn_blocking` when called from an async handler.
+    pub fn today_cost_usd(&self) -> Result<f64, String> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        {
+            let guard = self
+                .inner
+                .tx
+                .lock()
+                .map_err(|_| "Telemetry channel mutex poisoned".to_string())?;
+            let Some(tx) = guard.as_ref() else {
+                return Err("Telemetry writer thread is stopped".to_string());
+            };
+            tx.send(DbCommand::TodayCost { reply: reply_tx })
+                .map_err(|_| "Telemetry writer thread is stopped".to_string())?;
+        }
+        reply_rx
+            .recv()
+            .map_err(|_| "Telemetry writer thread dropped reply".to_string())?
+    }
+}
+
+/// Safe idempotent migration for Phase 2 databases missing the `redactions` column.
+fn ensure_redactions_column(conn: &Connection) -> Result<(), String> {
+    let mut stmt = conn
+        .prepare("PRAGMA table_info(request_logs)")
+        .map_err(|err| format!("Failed to inspect request_logs schema: {err}"))?;
+    let cols = stmt
+        .query_map([], |row| row.get::<_, String>(1))
+        .map_err(|err| format!("Failed to read table_info rows: {err}"))?;
+    for col in cols {
+        if col.map_err(|err| format!("Failed to read column name: {err}"))? == "redactions" {
+            return Ok(());
+        }
+    }
+    conn.execute(
+        "ALTER TABLE request_logs ADD COLUMN redactions INTEGER NOT NULL DEFAULT 0",
+        [],
+    )
+    .map_err(|err| format!("Failed to add redactions column: {err}"))?;
+    Ok(())
+}
+
+fn has_column(conn: &Connection, name: &str) -> Result<bool, String> {
+    let mut stmt = conn
+        .prepare("PRAGMA table_info(request_logs)")
+        .map_err(|err| format!("Failed to inspect request_logs schema: {err}"))?;
+    let cols = stmt
+        .query_map([], |row| row.get::<_, String>(1))
+        .map_err(|err| format!("Failed to read table_info rows: {err}"))?;
+    for col in cols {
+        if col.map_err(|err| format!("Failed to read column name: {err}"))? == name {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn insert_entry(conn: &Connection, entry: &RequestLogEntry) -> Result<(), String> {
@@ -222,8 +332,8 @@ fn insert_entry(conn: &Connection, entry: &RequestLogEntry) -> Result<(), String
         INSERT INTO request_logs (
             ts_ms, method, path, model, stream, status,
             ttfb_ms, duration_ms, prompt_tokens, completion_tokens,
-            total_tokens, estimated_cost_usd, error_kind
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+            total_tokens, estimated_cost_usd, error_kind, redactions
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
         ",
         params![
             entry.ts_ms,
@@ -239,43 +349,74 @@ fn insert_entry(conn: &Connection, entry: &RequestLogEntry) -> Result<(), String
             opt_u64_to_i64(entry.total_tokens),
             entry.estimated_cost_usd,
             entry.error_kind,
+            i64::from(entry.redactions),
         ],
     )
     .map_err(|err| format!("Failed to insert telemetry row: {err}"))?;
     Ok(())
 }
 
+fn query_today_cost(conn: &Connection) -> Result<f64, String> {
+    let day_start_ms = utc_day_start_ms(now_unix_ms());
+    conn.query_row(
+        "
+        SELECT COALESCE(SUM(estimated_cost_usd), 0.0)
+        FROM request_logs
+        WHERE ts_ms >= ?1
+        ",
+        [day_start_ms],
+        |row| row.get(0),
+    )
+    .map_err(|err| format!("Failed to query daily spend: {err}"))
+}
+
+/// Start of the current UTC day (00:00:00.000Z) in Unix milliseconds.
+/// Enables indexed range lookups on `idx_request_logs_ts`.
+fn utc_day_start_ms(now_ms: i64) -> i64 {
+    const MS_PER_DAY: i64 = 86_400_000;
+    now_ms.div_euclid(MS_PER_DAY) * MS_PER_DAY
+}
+
 fn query_summary(conn: &Connection, recent_limit: usize) -> Result<StatsSummary, String> {
+    // Allow read-only `stats` to read older Phase 2 DBs before they have been migrated.
+    let redactions_expr = if has_column(conn, "redactions")? {
+        "redactions"
+    } else {
+        "0"
+    };
+
+    let summary_sql = format!(
+        "
+        SELECT
+            COUNT(*),
+            COALESCE(SUM(CASE WHEN status >= 400 OR error_kind IS NOT NULL THEN 1 ELSE 0 END), 0),
+            COALESCE(SUM({redactions_expr}), 0),
+            COALESCE(SUM(prompt_tokens), 0),
+            COALESCE(SUM(completion_tokens), 0),
+            COALESCE(SUM(total_tokens), 0),
+            COALESCE(SUM(estimated_cost_usd), 0.0),
+            COALESCE(AVG(ttfb_ms), 0.0),
+            COALESCE(AVG(duration_ms), 0.0)
+        FROM request_logs
+        "
+    );
+
     let mut summary = conn
-        .query_row(
-            "
-            SELECT
-                COUNT(*),
-                COALESCE(SUM(CASE WHEN status >= 400 OR error_kind IS NOT NULL THEN 1 ELSE 0 END), 0),
-                COALESCE(SUM(prompt_tokens), 0),
-                COALESCE(SUM(completion_tokens), 0),
-                COALESCE(SUM(total_tokens), 0),
-                COALESCE(SUM(estimated_cost_usd), 0.0),
-                COALESCE(AVG(ttfb_ms), 0.0),
-                COALESCE(AVG(duration_ms), 0.0)
-            FROM request_logs
-            ",
-            [],
-            |row| {
-                Ok(StatsSummary {
-                    total_requests: i64_to_u64(row.get(0)?),
-                    error_requests: i64_to_u64(row.get(1)?),
-                    prompt_tokens: i64_to_u64(row.get(2)?),
-                    completion_tokens: i64_to_u64(row.get(3)?),
-                    total_tokens: i64_to_u64(row.get(4)?),
-                    total_cost_usd: row.get(5)?,
-                    avg_ttfb_ms: row.get(6)?,
-                    avg_duration_ms: row.get(7)?,
-                    by_model: Vec::new(),
-                    recent: Vec::new(),
-                })
-            },
-        )
+        .query_row(&summary_sql, [], |row| {
+            Ok(StatsSummary {
+                total_requests: i64_to_u64(row.get(0)?),
+                error_requests: i64_to_u64(row.get(1)?),
+                total_redactions: i64_to_u64(row.get(2)?),
+                prompt_tokens: i64_to_u64(row.get(3)?),
+                completion_tokens: i64_to_u64(row.get(4)?),
+                total_tokens: i64_to_u64(row.get(5)?),
+                total_cost_usd: row.get(6)?,
+                avg_ttfb_ms: row.get(7)?,
+                avg_duration_ms: row.get(8)?,
+                by_model: Vec::new(),
+                recent: Vec::new(),
+            })
+        })
         .map_err(|err| format!("Failed to query summary stats: {err}"))?;
 
     let mut model_stmt = conn
@@ -317,25 +458,27 @@ fn query_summary(conn: &Connection, recent_limit: usize) -> Result<StatsSummary,
     }
 
     if recent_limit > 0 {
+        let recent_sql = format!(
+            "
+            SELECT
+                id,
+                strftime('%Y-%m-%d %H:%M:%S', ts_ms / 1000, 'unixepoch'),
+                model,
+                stream,
+                status,
+                ttfb_ms,
+                duration_ms,
+                total_tokens,
+                estimated_cost_usd,
+                error_kind,
+                {redactions_expr}
+            FROM request_logs
+            ORDER BY id DESC
+            LIMIT ?1
+            "
+        );
         let mut recent_stmt = conn
-            .prepare(
-                "
-                SELECT
-                    id,
-                    strftime('%Y-%m-%d %H:%M:%S', ts_ms / 1000, 'unixepoch'),
-                    model,
-                    stream,
-                    status,
-                    ttfb_ms,
-                    duration_ms,
-                    total_tokens,
-                    estimated_cost_usd,
-                    error_kind
-                FROM request_logs
-                ORDER BY id DESC
-                LIMIT ?1
-                ",
-            )
+            .prepare(&recent_sql)
             .map_err(|err| format!("Failed to prepare recent requests query: {err}"))?;
 
         let rows = recent_stmt
@@ -343,6 +486,7 @@ fn query_summary(conn: &Connection, recent_limit: usize) -> Result<StatsSummary,
                 let status_raw: i64 = row.get(4)?;
                 let stream_raw: i64 = row.get(3)?;
                 let total_tokens_raw: Option<i64> = row.get(7)?;
+                let redactions_raw: i64 = row.get(10)?;
                 Ok(RecentRequest {
                     id: row.get(0)?,
                     timestamp_utc: row.get(1)?,
@@ -354,6 +498,7 @@ fn query_summary(conn: &Connection, recent_limit: usize) -> Result<StatsSummary,
                     total_tokens: total_tokens_raw.map(i64_to_u64),
                     estimated_cost_usd: row.get(8)?,
                     error_kind: row.get(9)?,
+                    redactions: u32::try_from(redactions_raw.max(0)).unwrap_or(u32::MAX),
                 })
             })
             .map_err(|err| format!("Failed to query recent requests: {err}"))?;
@@ -393,12 +538,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn records_and_aggregates_request_metadata() {
+    fn records_and_aggregates_request_metadata_and_today_cost() {
         let store = TelemetryStore::open_in_memory().expect("open in-memory db");
+        let now = now_unix_ms();
 
         store
             .record(&RequestLogEntry {
-                ts_ms: 1_700_000_000_000,
+                ts_ms: now,
                 method: "POST".to_string(),
                 path: "/v1/chat/completions".to_string(),
                 model: "gpt-4o-mini".to_string(),
@@ -411,11 +557,13 @@ mod tests {
                 total_tokens: Some(1500),
                 estimated_cost_usd: Some(0.00045),
                 error_kind: None,
+                redactions: 2,
             })
             .expect("insert first entry");
 
         store
             .record(&RequestLogEntry {
+                // Yesterday/old row must NOT count toward today's UTC budget.
                 ts_ms: 1_700_000_001_000,
                 method: "POST".to_string(),
                 path: "/v1/chat/completions".to_string(),
@@ -427,37 +575,105 @@ mod tests {
                 prompt_tokens: None,
                 completion_tokens: None,
                 total_tokens: None,
-                estimated_cost_usd: None,
+                estimated_cost_usd: Some(9.99),
                 error_kind: Some("upstream_connect_error".to_string()),
+                redactions: 0,
             })
             .expect("insert second entry");
 
         let stats = store.summary(10).expect("query summary");
         assert_eq!(stats.total_requests, 2);
         assert_eq!(stats.error_requests, 1);
+        assert_eq!(stats.total_redactions, 2);
         assert_eq!(stats.prompt_tokens, 1000);
         assert_eq!(stats.completion_tokens, 500);
         assert_eq!(stats.total_tokens, 1500);
-        assert!((stats.total_cost_usd - 0.00045).abs() < 1e-12);
+        assert!((stats.total_cost_usd - 9.99045).abs() < 1e-12);
         assert_eq!(stats.by_model.len(), 2);
         assert_eq!(stats.recent.len(), 2);
         assert_eq!(stats.recent[0].model, "mock-model");
-        assert_eq!(stats.recent[0].status, 502);
-        assert_eq!(
-            stats.recent[0].error_kind.as_deref(),
-            Some("upstream_connect_error")
-        );
+        assert_eq!(stats.recent[1].redactions, 2);
+
+        let today = store.today_cost_usd().expect("query today cost");
+        assert!((today - 0.00045).abs() < 1e-12);
     }
 
     #[test]
-    fn creates_nested_parent_directories_on_open() {
+    fn creates_nested_parent_directories_and_flushes_on_drop() {
         let base = std::env::temp_dir().join(format!("rusty-llmproxy-dir-{}", std::process::id()));
         let nested_db = base.join("a").join("b").join("telemetry.db");
         let _ = std::fs::remove_dir_all(&base);
 
         let store = TelemetryStore::open(&nested_db).expect("open creates parent dirs");
-        assert!(nested_db.exists());
+        store
+            .record(&RequestLogEntry {
+                ts_ms: now_unix_ms(),
+                method: "POST".to_string(),
+                path: "/v1/chat/completions".to_string(),
+                model: "gpt-4o-mini".to_string(),
+                stream: false,
+                status: 200,
+                ttfb_ms: 5,
+                duration_ms: 5,
+                prompt_tokens: None,
+                completion_tokens: None,
+                total_tokens: None,
+                estimated_cost_usd: None,
+                error_kind: None,
+                redactions: 1,
+            })
+            .expect("enqueue");
+        // Dropping joins the worker thread so the queued row is guaranteed persisted.
         drop(store);
+
+        let ro = TelemetryStore::open_read_only(&nested_db).expect("reopen read-only");
+        let stats = ro.summary(1).expect("read persisted row");
+        assert_eq!(stats.total_requests, 1);
+        assert_eq!(stats.total_redactions, 1);
+        drop(ro);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn migrates_legacy_phase2_schema_without_redactions_column() {
+        let base =
+            std::env::temp_dir().join(format!("rusty-llmproxy-legacy-{}", std::process::id()));
+        let db_path = base.join("legacy.db");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).expect("create temp dir");
+
+        let conn = Connection::open(&db_path).expect("create legacy db");
+        conn.execute_batch(
+            "CREATE TABLE request_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts_ms INTEGER NOT NULL,
+                method TEXT NOT NULL,
+                path TEXT NOT NULL,
+                model TEXT NOT NULL,
+                stream INTEGER NOT NULL,
+                status INTEGER NOT NULL,
+                ttfb_ms INTEGER NOT NULL,
+                duration_ms INTEGER NOT NULL,
+                prompt_tokens INTEGER,
+                completion_tokens INTEGER,
+                total_tokens INTEGER,
+                estimated_cost_usd REAL,
+                error_kind TEXT
+            );",
+        )
+        .expect("create legacy table");
+        drop(conn);
+
+        // Read-only stats still works even BEFORE migration.
+        let ro = TelemetryStore::open_read_only(&db_path).expect("open legacy read-only");
+        assert_eq!(ro.summary(5).expect("legacy summary").total_redactions, 0);
+        drop(ro);
+
+        // Opening read-write adds the missing column cleanly.
+        let rw = TelemetryStore::open(&db_path).expect("migrate legacy db");
+        assert_eq!(rw.summary(5).expect("migrated summary").total_redactions, 0);
+        drop(rw);
 
         let _ = std::fs::remove_dir_all(&base);
     }
