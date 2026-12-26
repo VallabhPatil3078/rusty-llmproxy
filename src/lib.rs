@@ -1,4 +1,6 @@
 pub mod config;
+pub mod firewall;
+pub mod limiter;
 pub mod pricing;
 pub mod proxy;
 pub mod telemetry;
@@ -13,21 +15,24 @@ use axum::{
     Json, Router,
 };
 use config::Config;
+use firewall::SecretFirewall;
+use limiter::RateLimiter;
 use pricing::PricingTable;
 use serde::Serialize;
 use telemetry::TelemetryStore;
 
 /// Shared read-only state accessible to every Axum route handler.
 ///
-/// `Arc<Config>`, `Arc<PricingTable>`, `TelemetryStore`, and `reqwest::Client`
-/// are all cheap to clone per request (`Arc` bumps a refcount; `reqwest::Client`
-/// shares its connection pool behind an internal `Arc`).
+/// All fields are cheap to clone per request (`Arc` bumps a refcount;
+/// `reqwest::Client` shares its connection pool behind an internal `Arc`).
 #[derive(Clone)]
 pub struct AppState {
     pub config: Arc<Config>,
     pub http_client: reqwest::Client,
     pub telemetry: TelemetryStore,
     pub pricing: Arc<PricingTable>,
+    pub firewall: Arc<SecretFirewall>,
+    pub rate_limiter: Option<RateLimiter>,
 }
 
 #[derive(Serialize)]
@@ -71,6 +76,9 @@ pub fn build_app_with_state(
     telemetry: TelemetryStore,
     pricing: PricingTable,
 ) -> Result<Router, String> {
+    let firewall = SecretFirewall::new()?;
+    let rate_limiter = config.rate_limit_rpm.map(RateLimiter::new);
+
     let http_client = reqwest::Client::builder()
         // Set connect timeout and per-read idle timeout (not a total request timeout).
         // `read_timeout` resets on every received chunk, so active long SSE streams
@@ -88,6 +96,8 @@ pub fn build_app_with_state(
         http_client,
         telemetry,
         pricing: Arc::new(pricing),
+        firewall: Arc::new(firewall),
+        rate_limiter,
     };
 
     let router = Router::new()

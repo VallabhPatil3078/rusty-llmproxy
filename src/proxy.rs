@@ -16,6 +16,7 @@ use axum::{
 use futures_core::Stream;
 use serde::{Deserialize, Serialize};
 
+use crate::firewall::FirewallDecision;
 use crate::pricing::PricingTable;
 use crate::telemetry::{now_unix_ms, RequestLogEntry, TelemetryStore};
 use crate::usage::UsageCollector;
@@ -25,8 +26,6 @@ use crate::AppState;
 const MAX_LOG_MODEL_CHARS: usize = 128;
 
 /// Minimal subset of request JSON fields parsed solely for metadata logging.
-/// We still forward the original raw bytes unchanged so unknown provider fields
-/// (tools, response_format, reasoning options, etc.) pass straight through.
 #[derive(Debug, Default, Deserialize)]
 struct ChatRequestMeta {
     model: Option<String>,
@@ -58,24 +57,192 @@ const FORWARDED_RESPONSE_HEADERS: [HeaderName; 5] = [
     HeaderName::from_static("openai-request-id"),
 ];
 
+const REDACTED_COUNT_HEADER: HeaderName = HeaderName::from_static("x-llmproxy-redacted");
+
 /// Forward `POST /v1/chat/completions` to the configured upstream API.
 ///
-/// Each response chunk is yielded immediately via `TelemetryStream` so real-time
-/// SSE streaming stays unbuffered while token usage, total duration, estimated
-/// cost, and mid-stream errors are captured into SQLite once the stream finishes.
+/// Order of checks before contacting upstream:
+/// 1. Sliding-window rate limit (`RATE_LIMIT_RPM`)
+/// 2. Daily UTC spend cap (`DAILY_BUDGET_USD`)
+/// 3. Secret/PII firewall (`SECRET_FIREWALL_MODE`: redact / block / off)
+///
+/// Responses stream immediately via `TelemetryStream` so SSE stays unbuffered
+/// while token usage, cost, duration, redaction counts, and errors are logged.
 pub async fn chat_completions(
     State(state): State<AppState>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
     let started_at = Instant::now();
-    let meta = extract_request_meta(&body);
-    let request_model = meta
+    let raw_meta = extract_request_meta(&body);
+    let stream_flag = raw_meta.stream;
+    // Always sanitize the client-supplied `model` before logging or persisting
+    // when the firewall is active, so a secret inside `"model"` never leaks.
+    let raw_request_model = raw_meta
         .model
         .as_deref()
         .filter(|m| !m.trim().is_empty())
-        .map(truncate_for_log);
-    let log_model = request_model.as_deref().unwrap_or("unknown");
+        .map(|m| {
+            if state.config.firewall_mode == crate::config::FirewallMode::Off {
+                truncate_for_log(m)
+            } else {
+                truncate_for_log(&state.firewall.redact_text(m))
+            }
+        });
+    let log_model = raw_request_model.as_deref().unwrap_or("unknown");
+
+    // 1. Sliding-window rate limit check (fast, in-memory).
+    if let Some(limiter) = &state.rate_limiter {
+        if let Err(retry_after_secs) = limiter.check_and_record() {
+            let elapsed_ms = started_at.elapsed().as_millis() as u64;
+            tracing::warn!(
+                model = log_model,
+                stream = stream_flag,
+                retry_after_secs,
+                "Rate limit exceeded"
+            );
+            record_telemetry(
+                &state.telemetry,
+                RequestLogEntry {
+                    ts_ms: now_unix_ms(),
+                    method: "POST".to_string(),
+                    path: "/v1/chat/completions".to_string(),
+                    model: log_model.to_string(),
+                    stream: stream_flag,
+                    status: StatusCode::TOO_MANY_REQUESTS.as_u16(),
+                    ttfb_ms: elapsed_ms,
+                    duration_ms: elapsed_ms,
+                    prompt_tokens: None,
+                    completion_tokens: None,
+                    total_tokens: None,
+                    estimated_cost_usd: None,
+                    error_kind: Some("rate_limit_exceeded".to_string()),
+                    redactions: 0,
+                },
+            );
+            let mut resp = error_response(
+                StatusCode::TOO_MANY_REQUESTS,
+                "Rate limit exceeded",
+                "rate_limit_exceeded",
+            );
+            if let Ok(val) = HeaderValue::from_str(&retry_after_secs.to_string()) {
+                resp.headers_mut().insert(RETRY_AFTER, val);
+            }
+            return resp;
+        }
+    }
+
+    // 2. Daily UTC spend cap check (offloaded so Tokio workers never block).
+    if let Some(budget_usd) = state.config.daily_budget_usd {
+        let telemetry = state.telemetry.clone();
+        let spent_result = tokio::task::spawn_blocking(move || telemetry.today_cost_usd()).await;
+        match spent_result {
+            Ok(Ok(spent_usd)) => {
+                if spent_usd >= budget_usd {
+                    let elapsed_ms = started_at.elapsed().as_millis() as u64;
+                    tracing::warn!(
+                        model = log_model,
+                        stream = stream_flag,
+                        spent_usd,
+                        budget_usd,
+                        "Daily budget cap exceeded"
+                    );
+                    record_telemetry(
+                        &state.telemetry,
+                        RequestLogEntry {
+                            ts_ms: now_unix_ms(),
+                            method: "POST".to_string(),
+                            path: "/v1/chat/completions".to_string(),
+                            model: log_model.to_string(),
+                            stream: stream_flag,
+                            status: StatusCode::TOO_MANY_REQUESTS.as_u16(),
+                            ttfb_ms: elapsed_ms,
+                            duration_ms: elapsed_ms,
+                            prompt_tokens: None,
+                            completion_tokens: None,
+                            total_tokens: None,
+                            estimated_cost_usd: None,
+                            error_kind: Some("budget_exceeded".to_string()),
+                            redactions: 0,
+                        },
+                    );
+                    return error_response(
+                        StatusCode::TOO_MANY_REQUESTS,
+                        "Daily budget cap exceeded",
+                        "budget_exceeded",
+                    );
+                }
+            }
+            Ok(Err(err)) => {
+                tracing::warn!(error = %err, "Budget check failed; failing closed");
+                return error_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "Unable to verify daily budget",
+                    "budget_check_error",
+                );
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "Budget check task failed; failing closed");
+                return error_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "Unable to verify daily budget",
+                    "budget_check_error",
+                );
+            }
+        }
+    }
+
+    // 3. Secret/PII firewall check on outgoing request body (never scans Authorization header).
+    let (forward_body, redactions): (Bytes, u32) = match state
+        .firewall
+        .inspect_body(&body, state.config.firewall_mode)
+    {
+        FirewallDecision::Pass(_) => (body, 0),
+        FirewallDecision::Redacted {
+            body: clean,
+            report,
+        } => {
+            let count = u32::try_from(report.total_matches).unwrap_or(u32::MAX);
+            tracing::info!(
+                model = log_model,
+                redactions = count,
+                rules = ?report.rules_triggered,
+                "Redacted secrets/PII from outgoing request body"
+            );
+            (Bytes::from(clean), count)
+        }
+        FirewallDecision::Blocked { report } => {
+            let elapsed_ms = started_at.elapsed().as_millis() as u64;
+            let rule_list = report.rules_triggered.join(", ");
+            tracing::warn!(
+                model = log_model,
+                matches = report.total_matches,
+                rules = %rule_list,
+                "Blocked outgoing request containing secrets/PII"
+            );
+            record_telemetry(
+                &state.telemetry,
+                RequestLogEntry {
+                    ts_ms: now_unix_ms(),
+                    method: "POST".to_string(),
+                    path: "/v1/chat/completions".to_string(),
+                    model: log_model.to_string(),
+                    stream: stream_flag,
+                    status: StatusCode::BAD_REQUEST.as_u16(),
+                    ttfb_ms: elapsed_ms,
+                    duration_ms: elapsed_ms,
+                    prompt_tokens: None,
+                    completion_tokens: None,
+                    total_tokens: None,
+                    estimated_cost_usd: None,
+                    error_kind: Some("firewall_blocked".to_string()),
+                    redactions: 0,
+                },
+            );
+            let msg = format!("Request blocked by secret firewall (matched: {rule_list})");
+            return error_response(StatusCode::BAD_REQUEST, &msg, "firewall_blocked");
+        }
+    };
 
     let upstream_url = build_chat_completions_url(&state.config.upstream_base_url);
     let mut request = state.http_client.post(&upstream_url);
@@ -94,7 +261,7 @@ pub async fn chat_completions(
         request = request.header(CONTENT_TYPE, "application/json");
     }
 
-    let upstream_resp = match request.body(body).send().await {
+    let upstream_resp = match request.body(forward_body).send().await {
         Ok(resp) => resp,
         Err(err) => {
             let elapsed_ms = started_at.elapsed().as_millis() as u64;
@@ -102,7 +269,7 @@ pub async fn chat_completions(
             let safe_err = err.without_url();
             tracing::warn!(
                 model = log_model,
-                stream = meta.stream,
+                stream = stream_flag,
                 latency_ms = elapsed_ms,
                 error = %safe_err,
                 "Upstream request failed"
@@ -114,7 +281,7 @@ pub async fn chat_completions(
                     method: "POST".to_string(),
                     path: "/v1/chat/completions".to_string(),
                     model: log_model.to_string(),
-                    stream: meta.stream,
+                    stream: stream_flag,
                     status: StatusCode::BAD_GATEWAY.as_u16(),
                     ttfb_ms: elapsed_ms,
                     duration_ms: elapsed_ms,
@@ -123,9 +290,14 @@ pub async fn chat_completions(
                     total_tokens: None,
                     estimated_cost_usd: None,
                     error_kind: Some("upstream_request_error".to_string()),
+                    redactions,
                 },
             );
-            return error_response(StatusCode::BAD_GATEWAY, "Upstream request failed");
+            return error_response(
+                StatusCode::BAD_GATEWAY,
+                "Upstream request failed",
+                "proxy_error",
+            );
         }
     };
 
@@ -142,6 +314,12 @@ pub async fn chat_completions(
                 resp_headers.insert(LOCATION, location.clone());
             }
         }
+        // Expose redaction count (never matched values) for local debugging.
+        if redactions > 0 {
+            if let Ok(val) = HeaderValue::from_str(&redactions.to_string()) {
+                resp_headers.insert(REDACTED_COUNT_HEADER, val);
+            }
+        }
     }
 
     // Wrap the upstream byte stream so SSE chunks flush live while we tap
@@ -152,8 +330,9 @@ pub async fn chat_completions(
         started_at,
         ttfb_ms,
         status: status.as_u16(),
-        request_model,
-        stream: meta.stream,
+        request_model: raw_request_model,
+        stream: stream_flag,
+        redactions,
         telemetry: state.telemetry.clone(),
         pricing: state.pricing.clone(),
         recorded: false,
@@ -166,6 +345,7 @@ pub async fn chat_completions(
             error_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "Failed to build proxy response",
+                "proxy_error",
             )
         })
 }
@@ -182,6 +362,7 @@ struct TelemetryStream {
     status: u16,
     request_model: Option<String>,
     stream: bool,
+    redactions: u32,
     telemetry: TelemetryStore,
     pricing: Arc<PricingTable>,
     recorded: bool,
@@ -234,6 +415,7 @@ impl TelemetryStream {
                 stream = self.stream,
                 ttfb_ms = self.ttfb_ms,
                 duration_ms,
+                redactions = self.redactions,
                 error_kind = kind,
                 "Chat completion stream ended abnormally"
             );
@@ -245,6 +427,7 @@ impl TelemetryStream {
                 stream = self.stream,
                 ttfb_ms = self.ttfb_ms,
                 duration_ms,
+                redactions = self.redactions,
                 total_tokens = ?total_tokens,
                 cost_usd = ?estimated_cost_usd,
                 "Forwarded chat completion"
@@ -267,6 +450,7 @@ impl TelemetryStream {
                 total_tokens,
                 estimated_cost_usd,
                 error_kind: error_kind.map(str::to_string),
+                redactions: self.redactions,
             },
         );
     }
@@ -365,11 +549,11 @@ fn copy_response_headers(source: &HeaderMap, target: &mut HeaderMap) {
 
 /// Build a JSON error response in an OpenAI-compatible shape.
 /// `Json(...).into_response()` never panics, avoiding `.unwrap()` in handlers.
-fn error_response(status: StatusCode, message: &str) -> Response {
+fn error_response(status: StatusCode, message: &str, error_type: &'static str) -> Response {
     let payload = ProxyErrorBody {
         error: ProxyErrorDetail {
             message: message.to_string(),
-            error_type: "proxy_error",
+            error_type,
         },
     };
     (status, Json(payload)).into_response()

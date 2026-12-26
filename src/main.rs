@@ -69,6 +69,9 @@ async fn run_server() {
         upstream = %config.upstream_base_url,
         db_path = %config.db_path.display(),
         pricing_path = %config.pricing_path.display(),
+        firewall_mode = ?config.firewall_mode,
+        daily_budget_usd = ?config.daily_budget_usd,
+        rate_limit_rpm = ?config.rate_limit_rpm,
         "Starting rusty-llmproxy"
     );
 
@@ -146,8 +149,8 @@ fn run_stats(db_override: Option<PathBuf>, recent: usize, as_json: bool) {
     println!("rusty-llmproxy stats ({})", db_path.display());
     println!("==========================================");
     println!(
-        "Requests: {} (errors: {})",
-        stats.total_requests, stats.error_requests
+        "Requests: {} (errors: {}, redactions: {})",
+        stats.total_requests, stats.error_requests, stats.total_redactions
     );
     println!(
         "Tokens:   {} total ({} prompt, {} completion)",
@@ -179,8 +182,8 @@ fn run_stats(db_override: Option<PathBuf>, recent: usize, as_json: bool) {
     if !stats.recent.is_empty() {
         println!("\nRecent Requests:");
         println!(
-            "  {:<19} {:<20} {:>6} {:>7} {:>8} {:>10}  COST / ERROR",
-            "TIMESTAMP (UTC)", "MODEL", "STATUS", "STREAM", "TOT MS", "TOKENS"
+            "  {:<19} {:<20} {:>6} {:>7} {:>5} {:>8} {:>10}  COST / ERROR",
+            "TIMESTAMP (UTC)", "MODEL", "STATUS", "STREAM", "RED", "TOT MS", "TOKENS"
         );
         for r in &stats.recent {
             let tokens = r
@@ -193,11 +196,12 @@ fn run_stats(db_override: Option<PathBuf>, recent: usize, as_json: bool) {
                 (None, None) => "-".to_string(),
             };
             println!(
-                "  {:<19} {:<20} {:>6} {:>7} {:>8} {:>10}  {}",
+                "  {:<19} {:<20} {:>6} {:>7} {:>5} {:>8} {:>10}  {}",
                 r.timestamp_utc,
                 truncate_display(&r.model, 20),
                 r.status,
                 if r.stream { "yes" } else { "no" },
+                r.redactions,
                 r.duration_ms,
                 tokens,
                 tail
