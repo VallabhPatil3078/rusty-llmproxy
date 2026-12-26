@@ -1,3 +1,4 @@
+pub mod cache;
 pub mod config;
 pub mod firewall;
 pub mod limiter;
@@ -14,6 +15,7 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
+use cache::ResponseCache;
 use config::Config;
 use firewall::SecretFirewall;
 use limiter::RateLimiter;
@@ -33,6 +35,7 @@ pub struct AppState {
     pub pricing: Arc<PricingTable>,
     pub firewall: Arc<SecretFirewall>,
     pub rate_limiter: Option<RateLimiter>,
+    pub response_cache: Option<ResponseCache>,
 }
 
 #[derive(Serialize)]
@@ -78,6 +81,10 @@ pub fn build_app_with_state(
 ) -> Result<Router, String> {
     let firewall = SecretFirewall::new()?;
     let rate_limiter = config.rate_limit_rpm.map(RateLimiter::new);
+    let response_cache = config
+        .cache
+        .enabled
+        .then(|| ResponseCache::new(config.cache));
 
     let http_client = reqwest::Client::builder()
         // Set connect timeout and per-read idle timeout (not a total request timeout).
@@ -98,6 +105,7 @@ pub fn build_app_with_state(
         pricing: Arc::new(pricing),
         firewall: Arc::new(firewall),
         rate_limiter,
+        response_cache,
     };
 
     let router = Router::new()

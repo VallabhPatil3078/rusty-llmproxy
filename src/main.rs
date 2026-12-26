@@ -72,8 +72,16 @@ async fn run_server() {
         firewall_mode = ?config.firewall_mode,
         daily_budget_usd = ?config.daily_budget_usd,
         rate_limit_rpm = ?config.rate_limit_rpm,
+        cache_enabled = config.cache.enabled,
+        log_bodies = config.log_bodies,
         "Starting rusty-llmproxy"
     );
+
+    if config.log_bodies {
+        tracing::warn!(
+            "Opt-in body logging is ENABLED (LOG_BODIES=true); sanitized request/response snippets will be stored in SQLite"
+        );
+    }
 
     let app = match build_app(config) {
         Ok(router) => router,
@@ -149,8 +157,8 @@ fn run_stats(db_override: Option<PathBuf>, recent: usize, as_json: bool) {
     println!("rusty-llmproxy stats ({})", db_path.display());
     println!("==========================================");
     println!(
-        "Requests: {} (errors: {}, redactions: {})",
-        stats.total_requests, stats.error_requests, stats.total_redactions
+        "Requests: {} (errors: {}, redactions: {}, cache hits: {})",
+        stats.total_requests, stats.error_requests, stats.total_redactions, stats.cache_hits
     );
     println!(
         "Tokens:   {} total ({} prompt, {} completion)",
@@ -182,8 +190,8 @@ fn run_stats(db_override: Option<PathBuf>, recent: usize, as_json: bool) {
     if !stats.recent.is_empty() {
         println!("\nRecent Requests:");
         println!(
-            "  {:<19} {:<20} {:>6} {:>7} {:>5} {:>8} {:>10}  COST / ERROR",
-            "TIMESTAMP (UTC)", "MODEL", "STATUS", "STREAM", "RED", "TOT MS", "TOKENS"
+            "  {:<19} {:<20} {:>6} {:>7} {:>5} {:>5} {:>8} {:>10}  COST / ERROR",
+            "TIMESTAMP (UTC)", "MODEL", "STATUS", "STREAM", "CACHE", "RED", "TOT MS", "TOKENS"
         );
         for r in &stats.recent {
             let tokens = r
@@ -196,11 +204,12 @@ fn run_stats(db_override: Option<PathBuf>, recent: usize, as_json: bool) {
                 (None, None) => "-".to_string(),
             };
             println!(
-                "  {:<19} {:<20} {:>6} {:>7} {:>5} {:>8} {:>10}  {}",
+                "  {:<19} {:<20} {:>6} {:>7} {:>5} {:>5} {:>8} {:>10}  {}",
                 r.timestamp_utc,
                 truncate_display(&r.model, 20),
                 r.status,
                 if r.stream { "yes" } else { "no" },
+                if r.cache_hit { "HIT" } else { "-" },
                 r.redactions,
                 r.duration_ms,
                 tokens,
