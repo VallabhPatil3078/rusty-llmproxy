@@ -112,6 +112,8 @@ pub fn build_app_with_state(
     let router = Router::new()
         .route("/healthz", get(healthz))
         .route("/dashboard", get(dashboard::dashboard_page))
+        .route("/flow", get(dashboard::flow_page))
+        .route("/flow.png", get(dashboard::flow_png))
         .route("/api/stats", get(dashboard::stats_api))
         .route("/v1/chat/completions", post(proxy::chat_completions))
         .with_state(state);
