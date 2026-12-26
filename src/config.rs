@@ -28,6 +28,26 @@ impl FirewallMode {
     }
 }
 
+/// Settings for the optional in-memory exact-match response cache.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CacheConfig {
+    pub enabled: bool,
+    pub ttl_secs: u64,
+    pub max_entries: usize,
+    pub max_body_bytes: usize,
+}
+
+impl Default for CacheConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            ttl_secs: 300,
+            max_entries: 256,
+            max_body_bytes: 1_048_576, // 1 MiB
+        }
+    }
+}
+
 /// Runtime configuration loaded from environment variables (with safe defaults).
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -46,6 +66,10 @@ pub struct Config {
     pub daily_budget_usd: Option<f64>,
     /// Optional sliding-window rate limit in requests per minute (`None` = unlimited).
     pub rate_limit_rpm: Option<u32>,
+    /// Exact-match non-streaming response cache settings (disabled by default).
+    pub cache: CacheConfig,
+    /// Opt-in prompt/response body persistence into SQLite (`false` by default).
+    pub log_bodies: bool,
 }
 
 impl Config {
@@ -61,10 +85,32 @@ impl Config {
         let daily_budget_usd = parse_optional_budget(env::var("DAILY_BUDGET_USD").ok().as_deref())?;
         let rate_limit_rpm = parse_optional_rpm(env::var("RATE_LIMIT_RPM").ok().as_deref())?;
 
+        let cache = CacheConfig {
+            enabled: parse_bool_env("CACHE_ENABLED", env::var("CACHE_ENABLED").ok().as_deref())?,
+            ttl_secs: parse_positive_u64(
+                "CACHE_TTL_SECS",
+                env::var("CACHE_TTL_SECS").ok().as_deref(),
+                CacheConfig::default().ttl_secs,
+            )?,
+            max_entries: parse_positive_usize(
+                "CACHE_MAX_ENTRIES",
+                env::var("CACHE_MAX_ENTRIES").ok().as_deref(),
+                CacheConfig::default().max_entries,
+            )?,
+            max_body_bytes: parse_positive_usize(
+                "CACHE_MAX_BODY_BYTES",
+                env::var("CACHE_MAX_BODY_BYTES").ok().as_deref(),
+                CacheConfig::default().max_body_bytes,
+            )?,
+        };
+        let log_bodies = parse_bool_env("LOG_BODIES", env::var("LOG_BODIES").ok().as_deref())?;
+
         let mut cfg = Self::parse_all(&raw_addr, &raw_upstream, db_path, pricing_path)?;
         cfg.firewall_mode = firewall_mode;
         cfg.daily_budget_usd = daily_budget_usd;
         cfg.rate_limit_rpm = rate_limit_rpm;
+        cfg.cache = cache;
+        cfg.log_bodies = log_bodies;
         Ok(cfg)
     }
 
@@ -78,7 +124,7 @@ impl Config {
         )
     }
 
-    /// Parse and validate core configuration fields with default Phase 3 policy settings.
+    /// Parse and validate core configuration fields with default policy, cache, and body-log settings.
     ///
     /// Rejects userinfo (`user:pass@`), query strings (`?api_key=...`), and fragments
     /// so secrets cannot leak into startup logs, `/healthz`, or malformed request URLs.
@@ -130,6 +176,8 @@ impl Config {
             firewall_mode: FirewallMode::default(),
             daily_budget_usd: None,
             rate_limit_rpm: None,
+            cache: CacheConfig::default(),
+            log_bodies: false,
         })
     }
 }
@@ -164,6 +212,46 @@ pub fn parse_optional_rpm(raw: Option<&str>) -> Result<Option<u32>, String> {
     Ok(Some(val))
 }
 
+/// Parse a boolean env var (`true/1/yes/on` vs `false/0/no/off`); defaults to `false`.
+pub fn parse_bool_env(name: &str, raw: Option<&str>) -> Result<bool, String> {
+    let Some(text) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(false);
+    };
+    match text.to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" => Ok(true),
+        "false" | "0" | "no" | "off" => Ok(false),
+        other => Err(format!(
+            "Invalid {name} '{other}': expected true/false (or 1/0)"
+        )),
+    }
+}
+
+fn parse_positive_u64(name: &str, raw: Option<&str>, default: u64) -> Result<u64, String> {
+    let Some(text) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(default);
+    };
+    let val = text
+        .parse::<u64>()
+        .map_err(|_| format!("Invalid {name} '{text}': must be a positive integer"))?;
+    if val == 0 {
+        return Err(format!("Invalid {name} '0': must be >= 1"));
+    }
+    Ok(val)
+}
+
+fn parse_positive_usize(name: &str, raw: Option<&str>, default: usize) -> Result<usize, String> {
+    let Some(text) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(default);
+    };
+    let val = text
+        .parse::<usize>()
+        .map_err(|_| format!("Invalid {name} '{text}': must be a positive integer"))?;
+    if val == 0 {
+        return Err(format!("Invalid {name} '0': must be >= 1"));
+    }
+    Ok(val)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -177,6 +265,8 @@ mod tests {
         assert_eq!(cfg.firewall_mode, FirewallMode::Redact);
         assert_eq!(cfg.daily_budget_usd, None);
         assert_eq!(cfg.rate_limit_rpm, None);
+        assert!(!cfg.cache.enabled);
+        assert!(!cfg.log_bodies);
 
         let cfg_with_path = Config::parse_values(
             "127.0.0.1:8080",
@@ -244,7 +334,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_phase3_firewall_budget_and_rate_limit_settings() {
+    fn parses_phase3_and_phase4_policy_flags() {
         assert_eq!(
             FirewallMode::parse("REDACT").ok(),
             Some(FirewallMode::Redact)
@@ -266,5 +356,20 @@ mod tests {
         assert_eq!(parse_optional_rpm(Some("60")).ok(), Some(Some(60)));
         assert!(parse_optional_rpm(Some("0")).is_err());
         assert!(parse_optional_rpm(Some("abc")).is_err());
+
+        assert_eq!(parse_bool_env("CACHE_ENABLED", None).ok(), Some(false));
+        assert_eq!(
+            parse_bool_env("CACHE_ENABLED", Some("true")).ok(),
+            Some(true)
+        );
+        assert_eq!(parse_bool_env("CACHE_ENABLED", Some("1")).ok(), Some(true));
+        assert_eq!(parse_bool_env("LOG_BODIES", Some("off")).ok(), Some(false));
+        assert!(parse_bool_env("LOG_BODIES", Some("maybe")).is_err());
+        assert_eq!(
+            parse_positive_u64("CACHE_TTL_SECS", Some("60"), 300).ok(),
+            Some(60)
+        );
+        assert!(parse_positive_u64("CACHE_TTL_SECS", Some("0"), 300).is_err());
+        assert!(parse_positive_usize("CACHE_MAX_ENTRIES", Some("0"), 256).is_err());
     }
 }
