@@ -2,6 +2,9 @@
 
 A lightweight local **LLM reverse proxy, secret firewall, exact-match cache, and token cost debugger** built in Rust.
 
+## Architecture Flow
+![rusty-llmproxy architecture flow](./Flow.png)
+
 ## Features
 - **Real-time SSE pass-through proxy** (`POST /v1/chat/completions`) with zero buffering, safe `Location` handling on `3xx` redirects (no auto-follow POST replay), idle `read_timeout`, and graceful Ctrl+C shutdown.
 - **Secret & PII firewall** (`redact` default | `block` | `off`) with 12 linear-time regex rules (OpenAI, Anthropic, AWS, GitHub, Google, Slack, PEM private keys, JWT, Bearer tokens, email, SSN, Luhn-checked credit cards), JSON key+value scanning, duplicate-key guard, and strict `image_url.url` base64 allowlist.
