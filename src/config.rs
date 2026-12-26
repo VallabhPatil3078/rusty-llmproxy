@@ -2,6 +2,32 @@ use std::env;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
+/// Behavior of the outgoing secret/PII firewall for request bodies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FirewallMode {
+    /// Replace detected secrets/PII with `[REDACTED:<KIND>]` before forwarding.
+    #[default]
+    Redact,
+    /// Reject requests containing secrets/PII with `400 Bad Request`.
+    Block,
+    /// Disable request body scanning.
+    Off,
+}
+
+impl FirewallMode {
+    /// Parse `SECRET_FIREWALL_MODE` (`redact` | `block` | `off`, case-insensitive).
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "redact" => Ok(Self::Redact),
+            "block" => Ok(Self::Block),
+            "off" => Ok(Self::Off),
+            other => Err(format!(
+                "Invalid SECRET_FIREWALL_MODE '{other}': expected redact, block, or off"
+            )),
+        }
+    }
+}
+
 /// Runtime configuration loaded from environment variables (with safe defaults).
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -14,6 +40,12 @@ pub struct Config {
     pub db_path: PathBuf,
     /// Path to the TOML model pricing table.
     pub pricing_path: PathBuf,
+    /// Secret/PII firewall mode (`redact`, `block`, or `off`).
+    pub firewall_mode: FirewallMode,
+    /// Optional daily UTC spend cap in USD (`None` = unlimited).
+    pub daily_budget_usd: Option<f64>,
+    /// Optional sliding-window rate limit in requests per minute (`None` = unlimited).
+    pub rate_limit_rpm: Option<u32>,
 }
 
 impl Config {
@@ -24,10 +56,19 @@ impl Config {
             env::var("UPSTREAM_BASE_URL").unwrap_or_else(|_| "http://127.0.0.1:9090".to_string());
         let db_path = env::var("DB_PATH").unwrap_or_else(|_| "rusty-llmproxy.db".to_string());
         let pricing_path = env::var("PRICING_PATH").unwrap_or_else(|_| "pricing.toml".to_string());
-        Self::parse_all(&raw_addr, &raw_upstream, db_path, pricing_path)
+        let raw_mode = env::var("SECRET_FIREWALL_MODE").unwrap_or_else(|_| "redact".to_string());
+        let firewall_mode = FirewallMode::parse(&raw_mode)?;
+        let daily_budget_usd = parse_optional_budget(env::var("DAILY_BUDGET_USD").ok().as_deref())?;
+        let rate_limit_rpm = parse_optional_rpm(env::var("RATE_LIMIT_RPM").ok().as_deref())?;
+
+        let mut cfg = Self::parse_all(&raw_addr, &raw_upstream, db_path, pricing_path)?;
+        cfg.firewall_mode = firewall_mode;
+        cfg.daily_budget_usd = daily_budget_usd;
+        cfg.rate_limit_rpm = rate_limit_rpm;
+        Ok(cfg)
     }
 
-    /// Parse and validate bind address and upstream URL with default telemetry paths.
+    /// Parse and validate bind address and upstream URL with default telemetry & policy settings.
     pub fn parse_values(raw_addr: &str, raw_upstream: &str) -> Result<Self, String> {
         Self::parse_all(
             raw_addr,
@@ -37,7 +78,7 @@ impl Config {
         )
     }
 
-    /// Parse and validate all configuration fields (pure helper, easy to unit test).
+    /// Parse and validate core configuration fields with default Phase 3 policy settings.
     ///
     /// Rejects userinfo (`user:pass@`), query strings (`?api_key=...`), and fragments
     /// so secrets cannot leak into startup logs, `/healthz`, or malformed request URLs.
@@ -86,8 +127,41 @@ impl Config {
             upstream_base_url,
             db_path: db_path.into(),
             pricing_path: pricing_path.into(),
+            firewall_mode: FirewallMode::default(),
+            daily_budget_usd: None,
+            rate_limit_rpm: None,
         })
     }
+}
+
+/// Parse optional `DAILY_BUDGET_USD`; empty/unset means unlimited.
+pub fn parse_optional_budget(raw: Option<&str>) -> Result<Option<f64>, String> {
+    let Some(text) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let val = text
+        .parse::<f64>()
+        .map_err(|_| format!("Invalid DAILY_BUDGET_USD '{text}': must be a number"))?;
+    if !val.is_finite() || val < 0.0 {
+        return Err(format!(
+            "Invalid DAILY_BUDGET_USD '{text}': must be finite and >= 0"
+        ));
+    }
+    Ok(Some(val))
+}
+
+/// Parse optional `RATE_LIMIT_RPM`; empty/unset means unlimited.
+pub fn parse_optional_rpm(raw: Option<&str>) -> Result<Option<u32>, String> {
+    let Some(text) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let val = text
+        .parse::<u32>()
+        .map_err(|_| format!("Invalid RATE_LIMIT_RPM '{text}': must be a positive integer"))?;
+    if val == 0 {
+        return Err("Invalid RATE_LIMIT_RPM '0': must be >= 1 (or unset to disable)".to_string());
+    }
+    Ok(Some(val))
 }
 
 #[cfg(test)]
@@ -100,6 +174,9 @@ mod tests {
             .expect("valid config should parse");
         assert_eq!(cfg.bind_addr.port(), 8080);
         assert_eq!(cfg.upstream_base_url, "http://127.0.0.1:9090");
+        assert_eq!(cfg.firewall_mode, FirewallMode::Redact);
+        assert_eq!(cfg.daily_budget_usd, None);
+        assert_eq!(cfg.rate_limit_rpm, None);
 
         let cfg_with_path = Config::parse_values(
             "127.0.0.1:8080",
@@ -164,5 +241,30 @@ mod tests {
         let err = Config::parse_values("not-an-addr", "http://127.0.0.1:9090")
             .expect_err("invalid socket addr must be rejected");
         assert!(err.contains("PROXY_BIND_ADDR"));
+    }
+
+    #[test]
+    fn parses_phase3_firewall_budget_and_rate_limit_settings() {
+        assert_eq!(
+            FirewallMode::parse("REDACT").ok(),
+            Some(FirewallMode::Redact)
+        );
+        assert_eq!(FirewallMode::parse("block").ok(), Some(FirewallMode::Block));
+        assert_eq!(FirewallMode::parse(" off ").ok(), Some(FirewallMode::Off));
+        assert!(FirewallMode::parse("warn").is_err());
+
+        assert_eq!(parse_optional_budget(None).ok(), Some(None));
+        assert_eq!(parse_optional_budget(Some("  ")).ok(), Some(None));
+        assert_eq!(parse_optional_budget(Some("0")).ok(), Some(Some(0.0)));
+        assert_eq!(parse_optional_budget(Some("2.50")).ok(), Some(Some(2.5)));
+        assert!(parse_optional_budget(Some("-1")).is_err());
+        assert!(parse_optional_budget(Some("nan")).is_err());
+        assert!(parse_optional_budget(Some("inf")).is_err());
+
+        assert_eq!(parse_optional_rpm(None).ok(), Some(None));
+        assert_eq!(parse_optional_rpm(Some("")).ok(), Some(None));
+        assert_eq!(parse_optional_rpm(Some("60")).ok(), Some(Some(60)));
+        assert!(parse_optional_rpm(Some("0")).is_err());
+        assert!(parse_optional_rpm(Some("abc")).is_err());
     }
 }
