@@ -1,0 +1,29 @@
+# AGENTS.md — rusty-llmproxy
+
+Keep this file concise (< 80 lines). Put multi-step runbooks in `.agents/skills/<name>/SKILL.md` and domain-specific notes in `.agents/rules/`.
+
+## Project Goal
+Local OpenAI-compatible LLM reverse proxy, secret firewall, and token cost debugger written in Rust.
+
+## Stack & Layout
+- Rust 2021 edition, `tokio`, `axum` 0.8, `serde`, `serde_json`, `tracing`, `dotenvy`
+- Planned: `reqwest` (streaming), `rusqlite` (telemetry), `regex` (redaction), `clap` (CLI)
+- Modules: `src/main.rs` (boot/routes), `src/config.rs` (env parsing)
+
+## Coding Conventions
+- Write clear, beginner-friendly Rust: avoid clever macros or unnecessary lifetimes.
+- Never use `.unwrap()` or `.expect()` inside HTTP request handlers; return proper HTTP error responses.
+- Keep diffs scoped to the requested phase/module; do not refactor unrelated code.
+- Briefly comment non-obvious async, streaming, or ownership choices.
+
+## Testing & Verification
+- Prefer local mock upstream servers inside `tests/` — never require paid API keys to run tests.
+- After code changes, run:
+  - `cargo test`
+  - `cargo clippy --all-targets -- -D warnings`
+  - `cargo fmt --check`
+
+## Security Guardrails
+- NEVER read, print, commit, or hardcode real `.env` files, API keys, or bearer tokens.
+- Log metadata (status, model, latency, tokens, cost) by default; prompt/response body logging must stay opt-in.
+- Use fake test keys in tests (e.g., `sk-test-fake-0000`) clearly marked as synthetic.
