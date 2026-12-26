@@ -1,5 +1,6 @@
 use std::env;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 
 /// Runtime configuration loaded from environment variables (with safe defaults).
 #[derive(Debug, Clone)]
@@ -9,6 +10,10 @@ pub struct Config {
     /// Validated base URL of the upstream OpenAI-compatible API (no trailing slash,
     /// no embedded credentials, no query string, no fragment).
     pub upstream_base_url: String,
+    /// Path to the local SQLite telemetry database.
+    pub db_path: PathBuf,
+    /// Path to the TOML model pricing table.
+    pub pricing_path: PathBuf,
 }
 
 impl Config {
@@ -17,15 +22,32 @@ impl Config {
         let raw_addr = env::var("PROXY_BIND_ADDR").unwrap_or_else(|_| "127.0.0.1:8080".to_string());
         let raw_upstream =
             env::var("UPSTREAM_BASE_URL").unwrap_or_else(|_| "http://127.0.0.1:9090".to_string());
-        Self::parse_values(&raw_addr, &raw_upstream)
+        let db_path = env::var("DB_PATH").unwrap_or_else(|_| "rusty-llmproxy.db".to_string());
+        let pricing_path = env::var("PRICING_PATH").unwrap_or_else(|_| "pricing.toml".to_string());
+        Self::parse_all(&raw_addr, &raw_upstream, db_path, pricing_path)
     }
 
-    /// Parse and validate raw configuration strings (pure helper, easy to unit test).
+    /// Parse and validate bind address and upstream URL with default telemetry paths.
+    pub fn parse_values(raw_addr: &str, raw_upstream: &str) -> Result<Self, String> {
+        Self::parse_all(
+            raw_addr,
+            raw_upstream,
+            "rusty-llmproxy.db".to_string(),
+            "pricing.toml".to_string(),
+        )
+    }
+
+    /// Parse and validate all configuration fields (pure helper, easy to unit test).
     ///
     /// Rejects userinfo (`user:pass@`), query strings (`?api_key=...`), and fragments
     /// so secrets cannot leak into startup logs, `/healthz`, or malformed request URLs.
     /// Error messages intentionally avoid echoing the raw `UPSTREAM_BASE_URL` value.
-    pub fn parse_values(raw_addr: &str, raw_upstream: &str) -> Result<Self, String> {
+    pub fn parse_all(
+        raw_addr: &str,
+        raw_upstream: &str,
+        db_path: impl Into<PathBuf>,
+        pricing_path: impl Into<PathBuf>,
+    ) -> Result<Self, String> {
         let bind_addr = raw_addr
             .parse::<SocketAddr>()
             .map_err(|err| format!("Invalid PROXY_BIND_ADDR '{raw_addr}': {err}"))?;
@@ -62,6 +84,8 @@ impl Config {
         Ok(Self {
             bind_addr,
             upstream_base_url,
+            db_path: db_path.into(),
+            pricing_path: pricing_path.into(),
         })
     }
 }
