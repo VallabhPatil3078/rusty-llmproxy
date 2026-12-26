@@ -37,6 +37,9 @@ clap = { version = "4", features = ["derive"] }
 # Minimal Stream trait for our non-buffering SSE/usage telemetry wrapper
 futures-core = "0.3"
 
+# Linear-time regex engine for secret/PII redaction and blocking (ReDoS-safe)
+regex = "1"
+
 [dev-dependencies]
 # Extra Tokio helpers (TCP writes + timeouts) for the mock SSE server in tests/
 tokio = { version = "1", features = ["io-util", "time"] }
