@@ -21,3 +21,10 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 # Load optional local .env files during development
 dotenvy = "0.15"
+
+# Async HTTP client for forwarding requests and streaming SSE bytes upstream
+reqwest = { version = "0.12", features = ["stream"] }
+
+[dev-dependencies]
+# Extra Tokio helpers (TCP writes + timeouts) for the mock SSE server in tests/
+tokio = { version = "1", features = ["io-util", "time"] }

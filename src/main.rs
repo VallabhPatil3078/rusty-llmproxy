@@ -1,36 +1,6 @@
-mod config;
-
-use std::sync::Arc;
-
-use axum::{extract::State, routing::get, Json, Router};
-use config::Config;
-use serde::Serialize;
+use rusty_llmproxy::{build_app, config::Config};
 use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
-
-/// Shared read-only state accessible to every Axum route handler.
-/// Wrapped in `Arc` so Axum can cheaply clone the pointer per request
-/// without cloning the underlying `Config` data.
-#[derive(Clone)]
-struct AppState {
-    config: Arc<Config>,
-}
-
-#[derive(Serialize)]
-struct HealthResponse {
-    status: &'static str,
-    service: &'static str,
-    upstream_base_url: String,
-}
-
-/// Simple readiness probe: `GET /healthz`.
-async fn healthz(State(state): State<AppState>) -> Json<HealthResponse> {
-    Json(HealthResponse {
-        status: "ok",
-        service: "rusty-llmproxy",
-        upstream_base_url: state.config.upstream_base_url.clone(),
-    })
-}
 
 #[tokio::main]
 async fn main() {
@@ -57,13 +27,13 @@ async fn main() {
         "Starting rusty-llmproxy"
     );
 
-    let state = AppState {
-        config: Arc::new(config),
+    let app = match build_app(config) {
+        Ok(router) => router,
+        Err(err) => {
+            tracing::error!(error = %err, "Failed to initialize proxy router");
+            std::process::exit(1);
+        }
     };
-
-    let app = Router::new()
-        .route("/healthz", get(healthz))
-        .with_state(state);
 
     let listener = match TcpListener::bind(bind_addr).await {
         Ok(l) => l,
