@@ -145,3 +145,104 @@ output_per_million = 0.0
 [models."text-embedding-ada-002"]
 input_per_million = 0.1
 output_per_million = 0.0
+
+# Anthropic prices copied on 2026-12-30 from
+# https://platform.claude.com/docs/en/about-claude/pricing
+# Cache writes, fast mode, US-only inference and web searches are added automatically.
+
+[models."claude-fable-5-2"]
+input_per_million = 8.0
+cached_input_per_million = 0.2
+output_per_million = 40.0
+
+[models."claude-mythos-5-2"]
+input_per_million = 8.0
+cached_input_per_million = 0.2
+output_per_million = 40.0
+
+[models."claude-fable-5-1"]
+input_per_million = 10.0
+cached_input_per_million = 0.25
+output_per_million = 50.0
+
+[models."claude-mythos-5-1"]
+input_per_million = 10.0
+cached_input_per_million = 0.25
+output_per_million = 50.0
+
+[models."claude-fable-5"]
+input_per_million = 10.0
+cached_input_per_million = 1.0
+output_per_million = 50.0
+
+[models."claude-mythos-5"]
+input_per_million = 10.0
+cached_input_per_million = 1.0
+output_per_million = 50.0
+
+[models."claude-opus-5-6"]
+input_per_million = 4.0
+cached_input_per_million = 0.2
+output_per_million = 20.0
+
+[models."claude-opus-5-5"]
+input_per_million = 4.0
+cached_input_per_million = 0.2
+output_per_million = 20.0
+
+[models."claude-opus-5"]
+input_per_million = 5.0
+cached_input_per_million = 0.5
+output_per_million = 25.0
+
+[models."claude-opus-4-8"]
+input_per_million = 5.0
+cached_input_per_million = 0.5
+output_per_million = 25.0
+
+[models."claude-opus-4-7"]
+input_per_million = 5.0
+cached_input_per_million = 0.5
+output_per_million = 25.0
+
+[models."claude-opus-4-6"]
+input_per_million = 5.0
+cached_input_per_million = 0.5
+output_per_million = 25.0
+
+[models."claude-opus-4-5"]
+input_per_million = 5.0
+cached_input_per_million = 0.5
+output_per_million = 25.0
+
+[models."claude-sonnet-5-6"]
+input_per_million = 2.0
+cached_input_per_million = 0.1
+output_per_million = 10.0
+
+[models."claude-sonnet-5-5"]
+input_per_million = 2.0
+cached_input_per_million = 0.1
+output_per_million = 10.0
+
+[models."claude-sonnet-5"]
+input_per_million = 2.0
+cached_input_per_million = 0.2
+output_per_million = 10.0
+
+[models."claude-sonnet-4-6"]
+input_per_million = 3.0
+cached_input_per_million = 0.3
+output_per_million = 15.0
+
+[models."claude-haiku-5-5"]
+input_per_million = 0.1
+cached_input_per_million = 0.01
+output_per_million = 0.5
+long_prompt_above_tokens = 100_000
+long_prompt_factor = 5.0
+
+[models."claude-haiku-4-5"]
+input_per_million = 1.0
+cached_input_per_million = 0.1
+output_per_million = 5.0

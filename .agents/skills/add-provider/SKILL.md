@@ -1,15 +1,15 @@
 ---
 name: add-provider
 description: >-
-  Configure, price, and verify a new OpenAI-compatible upstream LLM provider
-  in rusty-llmproxy (e.g., Ollama, OpenAI, Gemini OpenAI-compat, Groq,
-  OpenRouter, vLLM, or custom base paths). Use when adding a provider endpoint,
+  Configure, price, and verify a new OpenAI- or Anthropic-format upstream LLM
+  provider in rusty-llmproxy (e.g., Ollama, OpenAI, Anthropic, Gemini
+  OpenAI-compat, Groq, OpenRouter, vLLM, or custom base paths). Use when adding a provider endpoint,
   updating pricing.toml, or testing provider compatibility.
 ---
 
-# Add an OpenAI-Compatible Provider
+# Add a Provider
 
-Use this runbook to connect `rusty-llmproxy` to a new OpenAI-compatible API
+Use this runbook to connect `rusty-llmproxy` to a new OpenAI- or Anthropic-format API
 endpoint safely and verify it without leaking real credentials.
 
 ## 1. Check Base URL & Path Mapping
@@ -26,6 +26,10 @@ real `.env` files — edit locally or use `.env.example` as reference):
 | Groq | `https://api.groq.com/openai/v1` | `/openai/v1/chat/completions` |
 | OpenRouter | `https://openrouter.ai/api/v1` | `/api/v1/chat/completions` |
 
+Providers that offer Anthropic's format (`/v1/messages`) go into
+`ANTHROPIC_UPSTREAM_BASE_URL` instead (default `https://api.anthropic.com`). Both
+upstreams are active at once; `Endpoint::upstream_base_url()` picks one by path.
+
 URL validation rules enforced by [src/config.rs](../../../src/config.rs):
 - Scheme must be `http://` or `https://`.
 - Host must be non-empty.
@@ -38,7 +42,8 @@ If the provider uses a non-`/v1` and non-`/openai` version prefix (for example
 
 ## 2. Check Authentication Headers
 
-`src/proxy.rs` forwards only the headers in `FORWARDED_REQUEST_HEADERS`. If the new provider requires a custom auth header (such as
+`src/proxy.rs` forwards only the headers in `FORWARDED_REQUEST_HEADERS`, plus `x-api-key`
+and `anthropic-*` on Anthropic-format requests. If the new provider requires a custom auth header (such as
 `api-key` for Azure OpenAI), explicitly allowlist it in `src/proxy.rs` and add
 an integration test verifying it is forwarded and **never logged**.
 

@@ -358,9 +358,10 @@ impl SecretFirewall {
         let mut state = ScanState::default();
         // A remote MCP tool cannot work without the credentials that the caller put there
         // for exactly that purpose, so these fields are left out of the scan.
-        let mcp_auth = take_mcp_auth(json);
+        let mut exempt = take_mcp_auth(json);
+        exempt.extend(take_signed_turns(json));
         self.scan_json_value(json, mode, 0, &mut state);
-        restore_mcp_auth(json, mcp_auth);
+        restore(json, exempt);
 
         if state.total_matches == 0 {
             if !has_duplicate_keys(body) {
@@ -722,42 +723,84 @@ pub fn has_too_many_values(json: &[u8]) -> bool {
     separators > MAX_JSON_VALUES
 }
 
-/// Credentials of `{"type": "mcp"}` tools in a Responses API request, with their location.
-type McpAuth = Vec<(usize, &'static str, Value)>;
+/// Parts of a request that were taken out before a scan, with the JSON pointer of each.
+type Exempt = Vec<(String, Value)>;
 
 /// Hide the MCP credentials that `inspect_json` leaves in place, before a request is logged.
 pub fn hide_mcp_auth(json: &mut Value) {
     let hidden = take_mcp_auth(json)
         .into_iter()
-        .map(|(index, field, _)| (index, field, Value::from("[REDACTED:MCP_AUTH]")))
+        .map(|(pointer, _)| (pointer, Value::from("[REDACTED:MCP_AUTH]")))
         .collect();
-    restore_mcp_auth(json, hidden);
+    restore(json, hidden);
 }
 
-fn take_mcp_auth(json: &mut Value) -> McpAuth {
+fn take(json: &mut Value, pointers: Vec<String>) -> Exempt {
     let mut taken = Vec::new();
-    let Some(tools) = json.get_mut("tools").and_then(Value::as_array_mut) else {
-        return taken;
-    };
-    for (index, tool) in tools.iter_mut().enumerate() {
-        if tool["type"] != "mcp" {
-            continue;
-        }
-        for field in ["headers", "authorization", "server_url"] {
-            if let Some(value) = tool.get_mut(field) {
-                taken.push((index, field, value.take()));
-            }
+    for pointer in pointers {
+        if let Some(value) = json.pointer_mut(&pointer) {
+            taken.push((pointer, value.take()));
         }
     }
     taken
 }
 
-fn restore_mcp_auth(json: &mut Value, taken: McpAuth) {
-    for (index, field, value) in taken {
-        if let Some(slot) = json["tools"][index].get_mut(field) {
+fn restore(json: &mut Value, taken: Exempt) {
+    for (pointer, value) in taken {
+        if let Some(slot) = json.pointer_mut(&pointer) {
             *slot = value;
         }
     }
+}
+
+/// OpenAI lists MCP servers under `tools`, Anthropic under `mcp_servers`.
+fn take_mcp_auth(json: &mut Value) -> Exempt {
+    let mut pointers = Vec::new();
+    let count = |list: &Value| list.as_array().map_or(0, Vec::len);
+    for index in 0..count(&json["tools"]) {
+        if json["tools"][index]["type"] == "mcp" {
+            for field in ["headers", "authorization", "server_url"] {
+                pointers.push(format!("/tools/{index}/{field}"));
+            }
+        }
+    }
+    for index in 0..count(&json["mcp_servers"]) {
+        for field in ["authorization_token", "url"] {
+            pointers.push(format!("/mcp_servers/{index}/{field}"));
+        }
+    }
+    take(json, pointers)
+}
+
+/// Claude signs its reasoning together with everything before it, and rejects a conversation
+/// in which one of its own answers was changed. The provider wrote those answers, so there is
+/// nothing to hide from it. Answers before the first signature are still scanned: they were
+/// already scanned when Claude signed, so leaving them alone now would be a change.
+fn take_signed_turns(json: &mut Value) -> Exempt {
+    let Some(messages) = json["messages"].as_array() else {
+        return Vec::new();
+    };
+    let is_signed = |block: &Value| match block["type"].as_str() {
+        Some("thinking") => block["signature"].as_str().is_some_and(|s| !s.is_empty()),
+        Some("redacted_thinking") => block["data"].is_string(),
+        _ => false,
+    };
+    let from_model = |message: &Value| message["role"] == "assistant";
+    let first_signed = messages.iter().position(|message| {
+        let blocks = message["content"].as_array();
+        from_model(message) && blocks.is_some_and(|blocks| blocks.iter().any(is_signed))
+    });
+    let Some(first_signed) = first_signed else {
+        return Vec::new();
+    };
+    let pointers = messages
+        .iter()
+        .enumerate()
+        .skip(first_signed)
+        .filter(|(_, message)| from_model(message))
+        .map(|(index, _)| format!("/messages/{index}/content"))
+        .collect();
+    take(json, pointers)
 }
 
 /// Byte ranges of every accepted match of `rule` in `text`, in order.
@@ -817,6 +860,11 @@ fn is_personal_email(text: &str, start: usize, end: usize) -> bool {
     let is_escape = user.len() == 1 && text[..start].ends_with('\\');
     // `git@host` is the fixed SSH user of Git remotes, not a person.
     let is_git_remote = user == "git";
+    // Addresses of machines, as in `Co-Authored-By: Claude <noreply@anthropic.com>`.
+    let is_no_reply = matches!(
+        user.to_ascii_lowercase().as_str(),
+        "noreply" | "no-reply" | "donotreply" | "do-not-reply"
+    );
     // `logo@2x.png`
     let is_retina_image = matches!(domain.as_bytes(), [b'1'..=b'9', b'x', b'.', ..]);
     // `user@1000.service` is a systemd unit, `q@k.transpose(` a matrix product.
@@ -826,7 +874,7 @@ fn is_personal_email(text: &str, start: usize, end: usize) -> bool {
     .iter()
     .any(|kind| domain.ends_with(kind));
     let is_call = text[end..].starts_with('(');
-    !is_escape && !is_git_remote && !is_retina_image && !is_unit && !is_call
+    !is_escape && !is_git_remote && !is_no_reply && !is_retina_image && !is_unit && !is_call
 }
 
 /// Area 000, 666 and 9xx, group 00 and serial 0000 are never issued.
@@ -1442,5 +1490,80 @@ mod tests {
         ] {
             assert_eq!(fw.redact_text(text), text);
         }
+    }
+
+    #[test]
+    fn signed_model_turns_stay_unchanged_but_everything_else_is_scanned() {
+        let fw = SecretFirewall::new().expect("compile firewall");
+        let request = |block: Value| {
+            json!({
+                "system": "mail admin@example.com",
+                "messages": [
+                    {"role": "user", "content": format!("use {}", github_token())},
+                    {"role": "assistant", "content": [
+                        block,
+                        {"type": "text", "text": "write to bob@example.com"},
+                        {"type": "tool_use", "id": "t", "name": "Bash",
+                         "input": {"password": "Hq7xLm2Zp9"}}
+                    ]},
+                    {"role": "user", "content": [
+                        {"type": "tool_result", "tool_use_id": "t", "content": fake_aws_key()}
+                    ]}
+                ]
+            })
+        };
+        let signed = request(json!({"type": "thinking", "thinking": "", "signature": "c2ln"}));
+        let mut json = signed.clone();
+        let raw = signed.to_string();
+        let decision = fw.inspect_json(raw.as_bytes(), &mut json, FirewallMode::Redact);
+        let FirewallDecision::Redacted { report, .. } = decision else {
+            panic!("expected a redaction");
+        };
+        assert_eq!(report.total_matches, 3);
+        assert_eq!(json["messages"][1], signed["messages"][1]);
+        assert!(!json.to_string().contains(&github_token()));
+        assert!(!json.to_string().contains(&fake_aws_key()));
+
+        // An answer from before the first signature was redacted back then, so it still is.
+        let mut json = signed.clone();
+        let early = json!({"role": "assistant", "content": "write to eve@example.com"});
+        if let Some(messages) = json["messages"].as_array_mut() {
+            messages.insert(1, early);
+        }
+        let raw = json.to_string();
+        fw.inspect_json(raw.as_bytes(), &mut json, FirewallMode::Redact);
+        assert!(!json.to_string().contains("eve@example.com"));
+        assert!(json.to_string().contains("bob@example.com"));
+
+        // Without a signature the turn could have been written by anyone.
+        let mut json = request(json!({"type": "thinking", "thinking": "", "signature": ""}));
+        let raw = json.to_string();
+        fw.inspect_json(raw.as_bytes(), &mut json, FirewallMode::Redact);
+        assert!(!json.to_string().contains("bob@example.com"));
+        assert!(!json.to_string().contains("Hq7xLm2Zp9"));
+    }
+
+    #[test]
+    fn anthropic_mcp_credentials_are_forwarded_but_not_logged() {
+        let fw = SecretFirewall::new().expect("compile firewall");
+        let request = json!({"mcp_servers": [{
+            "type": "url", "name": "x", "url": "https://m/?api_key=Hq7xLm2Zp9Kt",
+            "authorization_token": github_token()
+        }]});
+        let mut json = request.clone();
+        let raw = request.to_string();
+        let decision = fw.inspect_json(raw.as_bytes(), &mut json, FirewallMode::Redact);
+        assert!(matches!(decision, FirewallDecision::Pass(_)));
+        assert_eq!(json, request);
+        hide_mcp_auth(&mut json);
+        assert!(!json.to_string().contains("Hq7x"));
+        assert!(!json.to_string().contains(&github_token()));
+    }
+
+    #[test]
+    fn no_reply_addresses_are_not_personal() {
+        let fw = SecretFirewall::new().expect("compile firewall");
+        let text = "Co-Authored-By: Claude <noreply@anthropic.com>";
+        assert_eq!(fw.redact_text(text), text);
     }
 }

@@ -3,7 +3,7 @@
 Keep this file concise (< 80 lines). Put multi-step runbooks in `.agents/skills/<name>/SKILL.md` and domain-specific notes in `.agents/rules/`.
 
 ## Project Goal
-Local OpenAI-compatible LLM reverse proxy, secret firewall, and token cost debugger written in Rust.
+Local LLM reverse proxy for OpenAI- and Anthropic-format APIs, secret firewall, and token cost debugger written in Rust.
 
 ## Stack & Layout
 - Rust 2021 edition, `tokio`, `axum` 0.8, `reqwest` 0.12 (stream), `rusqlite` 0.32 (bundled), `toml` 0.8, `clap` 4, `futures-core` 0.3, `regex` 1, `sha2` 0.10, `serde`, `serde_json`, `tracing`, `dotenvy`

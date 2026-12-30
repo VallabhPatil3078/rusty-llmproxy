@@ -15,7 +15,7 @@ const SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(8);
 #[derive(Parser)]
 #[command(
     name = "rusty-llmproxy",
-    about = "Local OpenAI-compatible LLM reverse proxy, secret firewall, and token cost debugger"
+    about = "Local reverse proxy for OpenAI- and Anthropic-format LLM APIs, with a secret firewall and cost tracking"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -70,6 +70,7 @@ async fn run_server() {
     tracing::info!(
         %bind_addr,
         upstream = %config.upstream_base_url,
+        anthropic_upstream = %config.anthropic_upstream_base_url,
         db_path = %config.db_path.display(),
         pricing_path = %config.pricing_path.display(),
         firewall_mode = ?config.firewall_mode,

@@ -11,7 +11,10 @@ Each running request also reserves its largest possible cost, so parallel reques
 **The cap can be exceeded:**
 - The last request admitted can overshoot by its own cost.
 - Parallel requests without an output limit can overshoot by more if their answers exceed 16,384 tokens. In a test with a $5 cap, 40 parallel requests with 100,000-token answers reached $33.
-- Long-context, priority-tier, hosted-tool and audio surcharges are not counted, nor is the hidden context behind `previous_response_id`.
+- OpenAI's long-context, priority-tier, hosted-tool and audio surcharges are not counted, nor is the hidden context behind `previous_response_id`.
+- For Claude, web searches and cache writes are counted afterwards but not reserved. Code execution time is not counted.
+
+**With a Claude subscription** you pay a fixed price, not per token. The costs shown are what the same usage would cost through the API, and the budget stops requests on that basis.
 
 **Some costs are guesses, shown with `~`:**
 - If a request is abandoned, times out or loses its connection, nobody knows what the provider will bill. The proxy records the reserved maximum, which can be more than you really pay.
@@ -37,6 +40,9 @@ It scans request bodies, including JSON stored inside strings such as tool-call 
 **Left alone on purpose:**
 - Request headers and the model's answers
 - `headers`, `authorization` and `server_url` of `mcp` tools in `/v1/responses`, because the tool cannot work without them. They are hidden in `LOG_BODIES`.
+- `authorization_token` and `url` of `mcp_servers` in `/v1/messages`, for the same reason
+- Claude's own earlier answers in a conversation, starting with the first one that contains signed thinking. Claude rejects the conversation if they change. Your messages, tool results and the system prompt are still scanned.
+- `noreply@` addresses
 - Long base64 in `encrypted_content`, `file_data`, `data` and `b64_json`, because changing a byte would break it
 - File paths, placeholders such as `your_key_1`, and unquoted values that read like code (`token = auth2_token`)
 
