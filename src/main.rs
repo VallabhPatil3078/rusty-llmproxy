@@ -191,8 +191,11 @@ fn run_stats(db_override: Option<PathBuf>, recent: usize, as_json: bool) {
         stats.total_requests, stats.error_requests, stats.total_redactions, stats.cache_hits
     );
     println!(
-        "Tokens:   {} total ({} prompt, {} completion)",
-        stats.total_tokens, stats.prompt_tokens, stats.completion_tokens
+        "Tokens:   {} total ({} new input, {} cached input, {} output)",
+        stats.total_tokens,
+        new_input(stats.prompt_tokens, stats.cached_tokens),
+        stats.cached_tokens,
+        stats.completion_tokens
     );
     println!("Cost:     ${:.6} (estimated USD)", stats.total_cost_usd);
     if stats.unpriced_requests > 0 {
@@ -209,15 +212,17 @@ fn run_stats(db_override: Option<PathBuf>, recent: usize, as_json: bool) {
     if !stats.by_model.is_empty() {
         println!("\nBy Model:");
         println!(
-            "  {:<28} {:>8} {:>12} {:>12}",
-            "MODEL", "REQS", "TOKENS", "COST (USD)"
+            "  {:<28} {:>8} {:>12} {:>12} {:>12} {:>12}",
+            "MODEL", "REQS", "NEW IN", "CACHED IN", "OUTPUT", "COST (USD)"
         );
         for m in &stats.by_model {
             println!(
-                "  {:<28} {:>8} {:>12} {:>12.6}",
+                "  {:<28} {:>8} {:>12} {:>12} {:>12} {:>12.6}",
                 truncate_display(&m.model, 28),
                 m.requests,
-                m.total_tokens,
+                new_input(m.prompt_tokens, m.cached_tokens),
+                m.cached_tokens,
+                m.completion_tokens,
                 m.total_cost_usd
             );
         }
@@ -226,13 +231,22 @@ fn run_stats(db_override: Option<PathBuf>, recent: usize, as_json: bool) {
     if !stats.recent.is_empty() {
         println!("\nRecent Requests:");
         println!(
-            "  {:<19} {:<20} {:>6} {:>7} {:>5} {:>5} {:>8} {:>10}  COST / ERROR",
-            "TIMESTAMP (UTC)", "MODEL", "STATUS", "STREAM", "CACHE", "RED", "TOT MS", "TOKENS"
+            "  {:<19} {:<20} {:>6} {:>7} {:>5} {:>5} {:>8} {:>10} {:>10} {:>10}  COST / ERROR",
+            "TIMESTAMP (UTC)",
+            "MODEL",
+            "STATUS",
+            "STREAM",
+            "CACHE",
+            "RED",
+            "TOT MS",
+            "NEW IN",
+            "CACHED IN",
+            "OUTPUT"
         );
         for r in &stats.recent {
-            let tokens = r
-                .total_tokens
-                .map_or_else(|| "-".to_string(), |t| t.to_string());
+            let count =
+                |tokens: Option<u64>| tokens.map_or_else(|| "-".to_string(), |t| t.to_string());
+            let cached = r.cached_tokens.unwrap_or(0);
             // `~` marks a guess: upstream never reported token usage.
             let approx = if r.usage_estimated { "~" } else { "" };
             let tail = match (&r.error_kind, r.estimated_cost_usd) {
@@ -242,7 +256,7 @@ fn run_stats(db_override: Option<PathBuf>, recent: usize, as_json: bool) {
                 (None, None) => "-".to_string(),
             };
             println!(
-                "  {:<19} {:<20} {:>6} {:>7} {:>5} {:>5} {:>8} {:>10}  {}",
+                "  {:<19} {:<20} {:>6} {:>7} {:>5} {:>5} {:>8} {:>10} {:>10} {:>10}  {}",
                 r.timestamp_utc,
                 truncate_display(&r.model, 20),
                 r.status,
@@ -250,11 +264,18 @@ fn run_stats(db_override: Option<PathBuf>, recent: usize, as_json: bool) {
                 if r.cache_hit { "HIT" } else { "-" },
                 r.redactions,
                 r.duration_ms,
-                tokens,
+                count(r.prompt_tokens.map(|prompt| new_input(prompt, cached))),
+                count(r.prompt_tokens.map(|_| cached)),
+                count(r.completion_tokens),
                 tail
             );
         }
     }
+}
+
+/// Input the provider did not already have in its cache.
+fn new_input(prompt_tokens: u64, cached_tokens: u64) -> u64 {
+    prompt_tokens.saturating_sub(cached_tokens)
 }
 
 fn truncate_display(value: &str, max_chars: usize) -> String {

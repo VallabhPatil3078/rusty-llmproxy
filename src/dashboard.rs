@@ -65,7 +65,7 @@ const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
       background: var(--bg);
       color: var(--text);
     }
-    .wrap { max-width: 1120px; margin: 0 auto; }
+    .wrap { max-width: 1320px; margin: 0 auto; }
     header {
       display: flex;
       justify-content: space-between;
@@ -91,7 +91,7 @@ const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
     label { color: var(--muted); font-size: 0.85rem; display: flex; gap: 6px; align-items: center; }
     .grid {
       display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+      grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
       gap: 12px;
       margin-bottom: 22px;
     }
@@ -111,9 +111,9 @@ const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
       border-radius: 8px;
       overflow-x: auto;
     }
-    table { width: 100%; border-collapse: collapse; font-size: 0.86rem; }
-    th, td { padding: 9px 12px; text-align: left; border-bottom: 1px solid var(--border); white-space: nowrap; }
-    th { color: var(--muted); font-weight: 500; font-size: 0.78rem; text-transform: uppercase; }
+    table { width: 100%; border-collapse: collapse; font-size: 0.84rem; }
+    th, td { padding: 9px 8px; text-align: left; border-bottom: 1px solid var(--border); white-space: nowrap; }
+    th { color: var(--muted); font-weight: 500; font-size: 0.74rem; text-transform: uppercase; }
     tr:last-child td { border-bottom: none; }
     td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
     .badge { padding: 2px 7px; border-radius: 999px; font-size: 0.75rem; font-weight: 600; }
@@ -191,8 +191,9 @@ const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
             <tr>
               <th>Model</th>
               <th class="num">Requests</th>
-              <th class="num">Prompt Tokens</th>
-              <th class="num">Completion Tokens</th>
+              <th class="num" title="Input that was not in the provider's cache yet">New Input</th>
+              <th class="num" title="Repeated input the provider read from its cache, at a lower price">Cached Input</th>
+              <th class="num">Output</th>
               <th class="num">Total Tokens</th>
               <th class="num">Est. Cost (USD)</th>
             </tr>
@@ -213,10 +214,12 @@ const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
               <th>Status</th>
               <th>Stream</th>
               <th>Cache</th>
-              <th class="num">Redactions</th>
+              <th class="num">Redacted</th>
               <th class="num">TTFB ms</th>
               <th class="num">Total ms</th>
-              <th class="num">Tokens</th>
+              <th class="num" title="Input that was not in the provider's cache yet">New Input</th>
+              <th class="num" title="Repeated input the provider read from its cache, at a lower price">Cached</th>
+              <th class="num">Output</th>
               <th>Cost / Error</th>
             </tr>
           </thead>
@@ -269,6 +272,9 @@ const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
         ['Redactions', String(data.total_redactions)],
         ['Cache Hits', String(data.cache_hits)],
         ['Total Tokens', data.total_tokens.toLocaleString()],
+        ['New Input', (data.prompt_tokens - data.cached_tokens).toLocaleString()],
+        ['Cached Input', data.cached_tokens.toLocaleString()],
+        ['Output', data.completion_tokens.toLocaleString()],
         ['Est. Cost', '$' + data.total_cost_usd.toFixed(6)],
         ['Unpriced', String(data.unpriced_requests)],
         ['Avg TTFB', data.avg_ttfb_ms.toFixed(1) + ' ms'],
@@ -295,7 +301,7 @@ const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
       if (!models.length) {
         const tr = document.createElement('tr');
         const cell = td('No requests recorded yet.', 'empty');
-        cell.colSpan = 6;
+        cell.colSpan = 7;
         tr.appendChild(cell);
         body.appendChild(tr);
         return;
@@ -304,7 +310,8 @@ const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
         const tr = document.createElement('tr');
         tr.appendChild(td(m.model));
         tr.appendChild(td(String(m.requests), 'num'));
-        tr.appendChild(td(m.prompt_tokens.toLocaleString(), 'num'));
+        tr.appendChild(td((m.prompt_tokens - m.cached_tokens).toLocaleString(), 'num'));
+        tr.appendChild(td(m.cached_tokens.toLocaleString(), 'num'));
         tr.appendChild(td(m.completion_tokens.toLocaleString(), 'num'));
         tr.appendChild(td(m.total_tokens.toLocaleString(), 'num'));
         tr.appendChild(td('$' + m.total_cost_usd.toFixed(6), 'num'));
@@ -318,7 +325,7 @@ const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
       if (!rows.length) {
         const tr = document.createElement('tr');
         const cell = td('No recent requests.', 'empty');
-        cell.colSpan = 10;
+        cell.colSpan = 12;
         tr.appendChild(cell);
         body.appendChild(tr);
         return;
@@ -333,7 +340,11 @@ const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
         tr.appendChild(td(String(r.redactions), 'num'));
         tr.appendChild(td(String(r.ttfb_ms), 'num'));
         tr.appendChild(td(String(r.duration_ms), 'num'));
-        tr.appendChild(td(r.total_tokens == null ? '-' : r.total_tokens.toLocaleString(), 'num'));
+        const cached = r.cached_tokens || 0;
+        const input = r.prompt_tokens;
+        tr.appendChild(td(input == null ? '-' : (input - cached).toLocaleString(), 'num'));
+        tr.appendChild(td(input == null ? '-' : cached.toLocaleString(), 'num'));
+        tr.appendChild(td(r.completion_tokens == null ? '-' : r.completion_tokens.toLocaleString(), 'num'));
         let tail = '-';
         // ~ marks a guess: upstream never reported token usage.
         const usd = r.estimated_cost_usd == null ? '' : (r.usage_estimated ? '~$' : '$') + r.estimated_cost_usd.toFixed(6);

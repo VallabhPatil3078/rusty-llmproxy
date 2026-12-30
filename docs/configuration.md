@@ -50,6 +50,14 @@ The path of a request decides where it goes, so both kinds of tools can run at t
 | `/api/stats` | The same numbers as JSON |
 | `/healthz` | Health check |
 
+## Token counts
+
+- **New input:** text the provider did not have in its cache yet. Claude's price for storing text in the cache is included in the cost.
+- **Cached input:** text sent again that the provider read from its own cache, at a lower price. This is not the proxy's cache, which the *Cache* column shows.
+- **Output:** what the model wrote.
+
+Coding agents send the whole conversation with every request, so cached input is often most of the total. In `/api/stats` and `stats --json`, `prompt_tokens` is all input and `cached_tokens` is the cached part of it.
+
 ## Model prices
 
 `pricing.toml` holds prices in USD per million tokens. It ships with OpenAI's and Anthropic's prices as copied on the dates noted in the file, so compare them with your provider's current price list. To add a model:
