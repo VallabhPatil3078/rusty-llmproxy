@@ -145,6 +145,11 @@ The [full list of limits](docs/limits.md) has the details.
 
 A request that fails a check is refused before it reaches the provider.
 
+## To Do
+
+- [ ] Try a second provider for real, such as Ollama or OpenAI. So far only Claude Code has been used with a real provider.
+- [ ] Offer ready-made downloads for Linux and Windows, built automatically for each release, so Rust is not needed.
+
 ## Contributing
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for the checks to run and the project layout.
