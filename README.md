@@ -3,7 +3,7 @@
 [![CI](https://github.com/VallabhPatil3078/rusty-llmproxy/actions/workflows/ci.yml/badge.svg)](https://github.com/VallabhPatil3078/rusty-llmproxy/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-LLM tools and coding agents can send your secrets to a provider, or run up a bill, without you noticing. rusty-llmproxy runs on your machine between your tools and any OpenAI- or Anthropic-format API, such as OpenAI, Claude, Gemini, OpenRouter or Ollama. It removes secrets from requests, enforces a daily budget, and shows what each request cost.
+LLM tools and coding agents can send your secrets to a provider, or run up a bill, without you noticing. rusty-llmproxy runs on your machine between tools such as Claude Code or the OpenAI SDK and the provider they use. It removes secrets from requests, enforces a daily budget, and shows what each request cost.
 
 Your app sends:
 ```text
@@ -19,7 +19,8 @@ deploy with GITHUB_TOKEN=[REDACTED:GITHUB_TOKEN] and DB_PASSWORD=[REDACTED:CREDE
 ## Features
 - **Secret firewall:** redacts API keys, passwords and personal data, or blocks the request.
 - **Daily budget:** stops requests once your cap is reached, including streams and parallel requests.
-- **Cost tracking:** tokens, cost and latency per request, in a local dashboard and on the command line.
+- **Any provider:** works with OpenAI- and Anthropic-format APIs at the same time, such as OpenAI, Claude, Gemini, OpenRouter and Ollama.
+- **Cost tracking:** new, cached and output tokens, cost and latency per request, in a local dashboard and on the command line.
 - **Rate limit and cache:** both optional. The cache answers repeated identical requests for free.
 - **Private by default:** stores metadata only, never prompts or API keys, unless you turn on body logging.
 
@@ -34,19 +35,27 @@ cd rusty-llmproxy
 cp .env.example .env
 ```
 
-**2. Choose your provider** by changing these lines in `.env`:
+**2. Set your budget and provider** in `.env`:
 ```sh
-UPSTREAM_BASE_URL=https://api.openai.com   # or http://127.0.0.1:11434 for Ollama
 DAILY_BUDGET_USD=5.00
+UPSTREAM_BASE_URL=https://api.openai.com   # or http://127.0.0.1:11434 for Ollama
 ```
-Claude needs no setting. It works [side by side](docs/configuration.md#providers) with the provider you choose here.
+If you only use Claude, leave `UPSTREAM_BASE_URL` as it is. Claude requests always go to Anthropic, [side by side](docs/configuration.md#providers) with the provider you set here.
 
 **3. Start the proxy**
 ```sh
 cargo run --release
 ```
 
-**4. Send a request with a fake secret** from a second terminal, where `OPENAI_API_KEY` is set:
+**4. Send a fake secret** from a second terminal, with the tool you use.
+
+Claude Code:
+```sh
+ANTHROPIC_BASE_URL=http://127.0.0.1:8080 claude -p "Repeat exactly: password=Fake1234pass"
+```
+Claude only receives `password=[REDACTED:CREDENTIAL]`, so that is what it should repeat.
+
+OpenAI, with `OPENAI_API_KEY` set:
 ```sh
 curl -i http://127.0.0.1:8080/v1/chat/completions \
   -H "Authorization: Bearer $OPENAI_API_KEY" \
@@ -54,7 +63,9 @@ curl -i http://127.0.0.1:8080/v1/chat/completions \
   -d '{"model": "gpt-4o-mini", "max_completion_tokens": 50,
        "messages": [{"role": "user", "content": "Say hi. password=Fake1234pass"}]}'
 ```
-The response headers should include `x-llmproxy-redacted: 1`. The request also appears at <http://127.0.0.1:8080/dashboard>.
+The response headers should include `x-llmproxy-redacted: 1`.
+
+Either way, the request appears at <http://127.0.0.1:8080/dashboard>.
 
 > [!NOTE]
 > With a budget set, models missing from [`pricing.toml`](pricing.toml) are refused with a `403`. [Add yours](docs/configuration.md#model-prices), with a price of 0 for local models.
@@ -68,6 +79,11 @@ export ANTHROPIC_BASE_URL=http://127.0.0.1:8080
 claude
 ```
 Your API key or Claude login is passed on to Anthropic. Anthropic's SDKs read the same variable.
+
+To use the proxy in every Claude Code session, add this to `~/.claude/settings.json`. Claude Code then only works while the proxy is running.
+```json
+{ "env": { "ANTHROPIC_BASE_URL": "http://127.0.0.1:8080" } }
+```
 
 ### OpenAI SDKs and compatible tools
 
@@ -98,6 +114,8 @@ cargo run --release -- stats                     # summary in the terminal
 cargo run --release -- stats --json --recent 5   # the same as JSON
 ```
 
+**Why are the token counts so high?** Coding agents send the whole conversation again with every request. Most of that is *cached input*, which costs much less than new input. With a Claude subscription you are not billed per token: the cost shown is what the same usage would cost through the API. [More about token counts](docs/configuration.md#token-counts)
+
 The settings you are most likely to change in `.env`:
 
 | Variable | Default | Purpose |
@@ -114,22 +132,16 @@ See [all settings, model prices and running as a service](docs/configuration.md)
 ## Know the Limits
 
 - **Keep a hard spending limit with your provider too.** Costs here are estimates, and the cap can be exceeded.
-- **Set `max_completion_tokens` in your requests.** Without it, parallel requests with very long answers can go well over the budget.
+- **Limit the answer length in your own OpenAI-format requests** with `max_completion_tokens`. Without it, parallel requests with very long answers can go well over the budget.
 - **The firewall catches accidents, not every secret.** Encoded or unusually written ones get through, and answers from the model are not scanned.
+- **Not every provider has been tried for real.** Claude Code has been used with Anthropic's API. Other providers are only tested against simulated servers, so please [report problems](https://github.com/VallabhPatil3078/rusty-llmproxy/issues).
 - **There is no login.** Keep the default address `127.0.0.1`, because anyone who can reach the proxy can use it.
 
 The [full list of limits](docs/limits.md) has the details.
 
 ## How It Works
 
-```mermaid
-flowchart LR
-    App[Your app] --> Host[Host check] --> Rate[Rate limit] --> Firewall[Secret firewall] --> Cache{Cached?}
-    Cache -- no --> Budget[Budget check] --> Provider[Provider]
-    Cache -- yes --> App
-    Provider -- live stream --> App
-    Provider -. tokens and cost .-> DB[(SQLite)] --> Dashboard[Dashboard and stats]
-```
+![A request passes the host check, rate limit, secret firewall, cache and daily budget before it reaches the provider. The answer is streamed back while tokens and cost are recorded.](docs/flow.svg)
 
 A request that fails a check is refused before it reaches the provider.
 
