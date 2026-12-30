@@ -30,6 +30,7 @@ Settings come from environment variables or a `.env` file in the directory the p
 | Path | Purpose |
 | :--- | :--- |
 | `/dashboard` | Dashboard |
+| `/flow` | Diagram of how a request flows |
 | `/api/stats` | The same numbers as JSON |
 | `/healthz` | Health check |
 
