@@ -73,7 +73,7 @@ async fn dashboard_serves_self_contained_html_with_security_headers() {
 }
 
 #[tokio::test]
-async fn flow_viewer_and_embedded_png_serve_with_security_headers() {
+async fn flow_viewer_and_embedded_diagram_serve_with_security_headers() {
     let cfg = Config::parse_values("127.0.0.1:0", "http://127.0.0.1:9090").expect("config");
     let store = TelemetryStore::open_in_memory().expect("db");
     let app = build_app_with_state(cfg, store, PricingTable::default()).expect("app");
@@ -95,26 +95,27 @@ async fn flow_viewer_and_embedded_png_serve_with_security_headers() {
     assert!(html.contains("pointerdown"));
     assert!(!html.contains("innerHTML"));
 
-    let png_resp = reqwest::get(format!("http://{addr}/flow.png"))
+    let svg_resp = reqwest::get(format!("http://{addr}/flow.svg"))
         .await
-        .expect("GET /flow.png");
-    assert_eq!(png_resp.status(), StatusCode::OK);
+        .expect("GET /flow.svg");
+    assert_eq!(svg_resp.status(), StatusCode::OK);
     assert_eq!(
-        png_resp
+        svg_resp
             .headers()
             .get(CONTENT_TYPE)
             .and_then(|v| v.to_str().ok()),
-        Some("image/png")
+        Some("image/svg+xml")
     );
     assert_eq!(
-        png_resp
+        svg_resp
             .headers()
             .get("x-content-type-options")
             .and_then(|v| v.to_str().ok()),
         Some("nosniff")
     );
-    let png_bytes = png_resp.bytes().await.expect("png bytes");
-    assert!(png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+    let svg = svg_resp.text().await.expect("svg text");
+    assert!(svg.starts_with("<svg"));
+    assert!(html.contains("/flow.svg"));
 
     task.abort();
 }

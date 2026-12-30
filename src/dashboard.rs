@@ -15,7 +15,7 @@ const MAX_API_RECENT: usize = 200;
 const DEFAULT_API_RECENT: usize = 25;
 
 /// Embedded architecture flow diagram so `/flow` and `/dashboard` work offline.
-const FLOW_PNG: &[u8] = include_bytes!("../Flow.png");
+const FLOW_SVG: &str = include_str!("../docs/flow.svg");
 
 const DASHBOARD_CSP: &str = "default-src 'none'; img-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'";
 
@@ -162,7 +162,6 @@ const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
       max-width: 96%;
       max-height: 92%;
       transform-origin: center center;
-      will-change: transform;
       pointer-events: none;
     }
   </style>
@@ -240,7 +239,7 @@ const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
       </div>
     </div>
     <div id="pan-stage" class="pan-stage">
-      <img id="flow-img" src="/flow.png" alt="rusty-llmproxy architecture flow" draggable="false">
+      <img id="flow-img" src="/flow.svg" alt="rusty-llmproxy architecture flow" draggable="false">
     </div>
   </div>
 
@@ -449,7 +448,7 @@ const FLOW_HTML: &str = r#"<!DOCTYPE html>
     .zoom-readout { color: var(--muted); font-size: 0.82rem; min-width: 48px; text-align: center; font-variant-numeric: tabular-nums; }
     .stage { flex: 1; overflow: hidden; cursor: grab; touch-action: none; user-select: none; display: flex; align-items: center; justify-content: center; }
     .stage.dragging { cursor: grabbing; }
-    .stage img { max-width: 96%; max-height: 92%; transform-origin: center center; will-change: transform; pointer-events: none; }
+    .stage img { max-width: 96%; max-height: 92%; transform-origin: center center; pointer-events: none; }
   </style>
 </head>
 <body>
@@ -464,7 +463,7 @@ const FLOW_HTML: &str = r#"<!DOCTYPE html>
     </div>
   </header>
   <main id="stage" class="stage">
-    <img id="flow-img" src="/flow.png" alt="rusty-llmproxy architecture flow" draggable="false">
+    <img id="flow-img" src="/flow.svg" alt="rusty-llmproxy architecture flow" draggable="false">
   </main>
   <script>
     const stage = document.getElementById('stage');
@@ -521,11 +520,11 @@ pub async fn flow_page() -> Response {
     html_response(FLOW_HTML)
 }
 
-/// Serve the embedded architecture flow PNG: `GET /flow.png`.
-pub async fn flow_png() -> Response {
-    let mut resp = (StatusCode::OK, FLOW_PNG).into_response();
+/// Serve the embedded architecture flow diagram: `GET /flow.svg`.
+pub async fn flow_svg() -> Response {
+    let mut resp = (StatusCode::OK, FLOW_SVG).into_response();
     let headers = resp.headers_mut();
-    headers.insert(CONTENT_TYPE, HeaderValue::from_static("image/png"));
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static("image/svg+xml"));
     headers.insert(
         CACHE_CONTROL,
         HeaderValue::from_static("public, max-age=3600"),

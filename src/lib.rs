@@ -127,7 +127,7 @@ pub fn build_app_with_state(
         .route("/healthz", get(healthz))
         .route("/dashboard", get(dashboard::dashboard_page))
         .route("/flow", get(dashboard::flow_page))
-        .route("/flow.png", get(dashboard::flow_png))
+        .route("/flow.svg", get(dashboard::flow_svg))
         .route("/api/stats", get(dashboard::stats_api))
         .route("/v1/chat/completions", post(proxy::chat_completions))
         .route("/v1/completions", post(proxy::completions))
