@@ -14,6 +14,7 @@ const SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(8);
 
 #[derive(Parser)]
 #[command(
+    version,
     name = "rusty-llmproxy",
     about = "Local reverse proxy for OpenAI- and Anthropic-format LLM APIs, with a secret firewall and cost tracking"
 )]
