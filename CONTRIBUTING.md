@@ -1,6 +1,6 @@
 # Contributing
 
-Run these before opening a pull request. CI runs the same checks on Linux and Windows:
+Run these before opening a pull request. CI runs the same checks on Linux and Windows, and skips them if only documentation changed:
 
 ```sh
 cargo fmt --check

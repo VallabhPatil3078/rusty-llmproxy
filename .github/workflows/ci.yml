@@ -14,16 +14,64 @@ env:
   RUST_TOOLCHAIN: "1.99.1"
 
 jobs:
-  check:
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      code: ${{ steps.filter.outputs.code }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 2 # the PR's merge commit and its parents
+          persist-credentials: false
+      - id: filter
+        name: Look for changes other than documentation
+        # Anything not listed here counts as code, such as docs/flow.svg, which is
+        # built into the program. Pushes to main are always tested.
+        run: |
+          code=true
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            files=$(git diff --name-only --no-renames HEAD^1 HEAD)
+            echo "$files"
+            if ! grep -qvE '^LICENSE$|\.md$|^docs/.*\.(png|jpg)$' <<< "$files"; then
+              code=false
+            fi
+          fi
+          echo "code=$code" | tee -a "$GITHUB_OUTPUT"
+
+  test:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - run: rustup toolchain install ${{ env.RUST_TOOLCHAIN }} --profile minimal --component clippy,rustfmt
       - run: rustup default ${{ env.RUST_TOOLCHAIN }}
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
+
+  # The one check to require before merging. It always reports a result, while a skipped
+  # matrix job would leave a required check waiting forever.
+  ci-passed:
+    name: CI passed
+    needs: [changes, test]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - env:
+          CHANGES: ${{ needs.changes.result }}
+          CODE: ${{ needs.changes.outputs.code }}
+          TEST: ${{ needs.test.result }}
+        run: |
+          echo "changes: $CHANGES, code: $CODE, test: $TEST"
+          [ "$CHANGES" = success ]
+          [ "$TEST" = success ] || { [ "$CODE" = false ] && [ "$TEST" = skipped ]; }
