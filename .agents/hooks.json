@@ -6,7 +6,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "powershell -NoProfile -ExecutionPolicy Bypass -File ./hooks/guard-secrets.ps1",
+            "command": "sh ./hooks/guard-secrets.sh || powershell -NoProfile -ExecutionPolicy Bypass -File ./hooks/guard-secrets.ps1",
             "timeout": 5
           }
         ]

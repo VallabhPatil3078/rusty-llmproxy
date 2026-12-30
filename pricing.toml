@@ -1,5 +1,13 @@
-# Editable placeholder pricing table (USD per 1,000,000 tokens).
-# Loaded in Phase 2 for cost estimation. Update values to match your provider.
+# Model prices in USD per 1,000,000 tokens. Edit to match your provider.
+#
+# - Dated snapshots (`gpt-4o-2024-08-06`) use the price of the undated name.
+# - `cached_input_per_million` is optional; without it cached tokens cost the input rate.
+# - With DAILY_BUDGET_USD set, models missing here are rejected (see UNPRICED_MODELS).
+# - List local models with zero prices so a budget never blocks them.
+#
+# OpenAI prices copied on 2026-12-30 from https://developers.openai.com/api/docs/pricing
+# (standard tier, short context). Long-context, priority and regional surcharges are
+# NOT modelled, so such requests cost more than estimated here.
 
 [models."mock-model"]
 input_per_million = 0.0
@@ -9,6 +17,131 @@ output_per_million = 0.0
 input_per_million = 0.0
 output_per_million = 0.0
 
+[models."gpt-6.3-astra"]
+input_per_million = 8.0
+cached_input_per_million = 0.4
+output_per_million = 40.0
+
+[models."gpt-6.2-astra"]
+input_per_million = 8.0
+cached_input_per_million = 0.4
+output_per_million = 40.0
+
+[models."gpt-6-astra"]
+input_per_million = 10.0
+cached_input_per_million = 1.0
+output_per_million = 50.0
+
+[models."gpt-6.2-sol"]
+input_per_million = 2.0
+cached_input_per_million = 0.1
+output_per_million = 10.0
+
+[models."gpt-6.1-sol"]
+input_per_million = 2.0
+cached_input_per_million = 0.1
+output_per_million = 10.0
+
+[models."gpt-6-sol"]
+input_per_million = 2.0
+cached_input_per_million = 0.2
+output_per_million = 10.0
+
+[models."gpt-6.1-terra"]
+input_per_million = 1.0
+cached_input_per_million = 0.05
+output_per_million = 5.0
+
+[models."gpt-6-luna"]
+input_per_million = 0.1
+cached_input_per_million = 0.01
+output_per_million = 0.5
+
+[models."gpt-5.6-sol"]
+input_per_million = 5.0
+cached_input_per_million = 0.5
+output_per_million = 30.0
+
+[models."gpt-5.6-terra"]
+input_per_million = 2.0
+cached_input_per_million = 0.2
+output_per_million = 12.0
+
+[models."gpt-5.6-luna"]
+input_per_million = 0.2
+cached_input_per_million = 0.02
+output_per_million = 1.2
+
+[models."gpt-5.5"]
+input_per_million = 5.0
+cached_input_per_million = 0.5
+output_per_million = 30.0
+
+[models."gpt-5.5-pro"]
+input_per_million = 30.0
+output_per_million = 180.0
+
+[models."gpt-5.4"]
+input_per_million = 2.5
+cached_input_per_million = 0.25
+output_per_million = 15.0
+
+[models."gpt-5.4-pro"]
+input_per_million = 30.0
+output_per_million = 180.0
+
+[models."gpt-5.4-mini"]
+input_per_million = 0.75
+cached_input_per_million = 0.075
+output_per_million = 4.5
+
+[models."gpt-5.4-nano"]
+input_per_million = 0.2
+cached_input_per_million = 0.02
+output_per_million = 1.25
+
+[models."gpt-5.2"]
+input_per_million = 1.75
+cached_input_per_million = 0.175
+output_per_million = 14.0
+
+[models."gpt-5.2-pro"]
+input_per_million = 21.0
+output_per_million = 168.0
+
+[models."gpt-5.1"]
+input_per_million = 1.25
+cached_input_per_million = 0.125
+output_per_million = 10.0
+
+[models."gpt-4.1"]
+input_per_million = 2.0
+cached_input_per_million = 0.5
+output_per_million = 8.0
+
+[models."gpt-4.1-mini"]
+input_per_million = 0.4
+cached_input_per_million = 0.1
+output_per_million = 1.6
+
+[models."gpt-4o"]
+input_per_million = 2.5
+cached_input_per_million = 1.25
+output_per_million = 10.0
+
 [models."gpt-4o-mini"]
 input_per_million = 0.15
-output_per_million = 0.60
+cached_input_per_million = 0.075
+output_per_million = 0.6
+
+[models."text-embedding-3-small"]
+input_per_million = 0.02
+output_per_million = 0.0
+
+[models."text-embedding-3-large"]
+input_per_million = 0.13
+output_per_million = 0.0
+
+[models."text-embedding-ada-002"]
+input_per_million = 0.1
+output_per_million = 0.0

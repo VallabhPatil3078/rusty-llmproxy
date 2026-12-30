@@ -9,6 +9,9 @@ use rusty_llmproxy::{
 use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
 
+/// Less than the 10 seconds after which `docker stop` kills a container.
+const SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(8);
+
 #[derive(Parser)]
 #[command(
     name = "rusty-llmproxy",
@@ -106,12 +109,31 @@ async fn run_server() {
         }
     };
 
-    if let Err(err) = axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await
-    {
-        tracing::error!(error = %err, "HTTP server exited with error");
-        std::process::exit(1);
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let server = axum::serve(listener, app).with_graceful_shutdown(async {
+        let _ = stop_rx.await;
+    });
+    // First signal: stop accepting and let running requests finish. A second signal or the
+    // deadline ends them. Returning drops them, which still records their usage.
+    let deadline = async {
+        shutdown_signal().await;
+        tracing::info!("Shutdown signal received; draining active connections");
+        let _ = stop_tx.send(());
+        tokio::select! {
+            () = shutdown_signal() => {}
+            () = tokio::time::sleep(SHUTDOWN_GRACE) => {}
+        }
+        tracing::warn!("Closing connections that are still open");
+    };
+
+    tokio::select! {
+        result = server => {
+            if let Err(err) = result {
+                tracing::error!(error = %err, "HTTP server exited with error");
+                std::process::exit(1);
+            }
+        }
+        () = deadline => {}
     }
 }
 
@@ -172,6 +194,12 @@ fn run_stats(db_override: Option<PathBuf>, recent: usize, as_json: bool) {
         stats.total_tokens, stats.prompt_tokens, stats.completion_tokens
     );
     println!("Cost:     ${:.6} (estimated USD)", stats.total_cost_usd);
+    if stats.unpriced_requests > 0 {
+        println!(
+            "          {} request(s) not included: add their models to pricing.toml",
+            stats.unpriced_requests
+        );
+    }
     println!(
         "Latency:  avg TTFB {:.1} ms | avg total {:.1} ms",
         stats.avg_ttfb_ms, stats.avg_duration_ms
@@ -204,10 +232,12 @@ fn run_stats(db_override: Option<PathBuf>, recent: usize, as_json: bool) {
             let tokens = r
                 .total_tokens
                 .map_or_else(|| "-".to_string(), |t| t.to_string());
+            // `~` marks a guess: upstream never reported token usage.
+            let approx = if r.usage_estimated { "~" } else { "" };
             let tail = match (&r.error_kind, r.estimated_cost_usd) {
-                (Some(err), Some(cost)) => format!("${cost:.6} ({err})"),
+                (Some(err), Some(cost)) => format!("{approx}${cost:.6} ({err})"),
                 (Some(err), None) => err.clone(),
-                (None, Some(cost)) => format!("${cost:.6}"),
+                (None, Some(cost)) => format!("{approx}${cost:.6}"),
                 (None, None) => "-".to_string(),
             };
             println!(
@@ -237,13 +267,34 @@ fn truncate_display(value: &str, max_chars: usize) -> String {
     s
 }
 
-/// Wait for Ctrl+C so in-flight SSE responses can finish draining cleanly.
+/// Wait for Ctrl+C or SIGTERM (sent by systemd, Docker and `kill`).
 async fn shutdown_signal() {
-    if let Err(err) = tokio::signal::ctrl_c().await {
-        tracing::warn!(error = %err, "Failed to install Ctrl+C signal handler");
-        // Keep serving instead of triggering immediate shutdown on signal setup failure.
-        std::future::pending::<()>().await;
-        return;
+    let ctrl_c = async {
+        if let Err(err) = tokio::signal::ctrl_c().await {
+            tracing::warn!(error = %err, "Failed to install Ctrl+C signal handler");
+            // Keep serving instead of shutting down because signal setup failed.
+            std::future::pending::<()>().await;
+        }
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        use tokio::signal::unix::{signal, SignalKind};
+        match signal(SignalKind::terminate()) {
+            Ok(mut stream) => {
+                stream.recv().await;
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "Failed to install SIGTERM handler");
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        () = ctrl_c => {}
+        () = terminate => {}
     }
-    tracing::info!("Shutdown signal received; draining active connections");
 }

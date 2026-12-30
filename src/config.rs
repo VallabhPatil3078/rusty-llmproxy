@@ -2,6 +2,12 @@ use std::env;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
+/// Reasoning models can stay silent for minutes before a non-streaming answer.
+const DEFAULT_UPSTREAM_TIMEOUT_SECS: u64 = 600;
+
+/// 32 MiB leaves room for several base64 images in one request.
+const DEFAULT_MAX_REQUEST_BODY_BYTES: usize = 32 * 1024 * 1024;
+
 /// Behavior of the outgoing secret/PII firewall for request bodies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum FirewallMode {
@@ -70,6 +76,20 @@ pub struct Config {
     pub cache: CacheConfig,
     /// Opt-in prompt/response body persistence into SQLite (`false` by default).
     pub log_bodies: bool,
+    /// Include the PII rules (email, SSN, card numbers) in the firewall.
+    pub firewall_pii: bool,
+    /// Longest silence tolerated from the upstream, both before and during a response.
+    pub upstream_timeout_secs: u64,
+    /// Largest accepted request body in bytes.
+    pub max_request_body_bytes: usize,
+    /// Ask upstream for token usage on streams when the client did not.
+    pub inject_stream_usage: bool,
+    /// With a daily budget set, reject models that have no price (they cannot be counted).
+    pub block_unpriced_models: bool,
+    /// Delete telemetry rows older than this many days (`None` = keep forever).
+    pub log_retention_days: Option<u32>,
+    /// Extra host names under which clients may reach a loopback-bound proxy.
+    pub allowed_hosts: Vec<String>,
 }
 
 impl Config {
@@ -104,6 +124,30 @@ impl Config {
             )?,
         };
         let log_bodies = parse_bool_env("LOG_BODIES", env::var("LOG_BODIES").ok().as_deref())?;
+        let firewall_pii = parse_bool_env_or(
+            "FIREWALL_PII",
+            env::var("FIREWALL_PII").ok().as_deref(),
+            true,
+        )?;
+        let upstream_timeout_secs = parse_positive_u64(
+            "UPSTREAM_TIMEOUT_SECS",
+            env::var("UPSTREAM_TIMEOUT_SECS").ok().as_deref(),
+            DEFAULT_UPSTREAM_TIMEOUT_SECS,
+        )?;
+        let max_request_body_bytes = parse_positive_usize(
+            "MAX_REQUEST_BODY_BYTES",
+            env::var("MAX_REQUEST_BODY_BYTES").ok().as_deref(),
+            DEFAULT_MAX_REQUEST_BODY_BYTES,
+        )?;
+        let inject_stream_usage = parse_bool_env_or(
+            "INJECT_STREAM_USAGE",
+            env::var("INJECT_STREAM_USAGE").ok().as_deref(),
+            true,
+        )?;
+        let block_unpriced_models =
+            parse_unpriced_policy(env::var("UNPRICED_MODELS").ok().as_deref())?;
+        let log_retention_days =
+            parse_optional_days(env::var("LOG_RETENTION_DAYS").ok().as_deref())?;
 
         let mut cfg = Self::parse_all(&raw_addr, &raw_upstream, db_path, pricing_path)?;
         cfg.firewall_mode = firewall_mode;
@@ -111,6 +155,18 @@ impl Config {
         cfg.rate_limit_rpm = rate_limit_rpm;
         cfg.cache = cache;
         cfg.log_bodies = log_bodies;
+        cfg.firewall_pii = firewall_pii;
+        cfg.upstream_timeout_secs = upstream_timeout_secs;
+        cfg.max_request_body_bytes = max_request_body_bytes;
+        cfg.inject_stream_usage = inject_stream_usage;
+        cfg.block_unpriced_models = block_unpriced_models;
+        cfg.log_retention_days = log_retention_days;
+        cfg.allowed_hosts = env::var("ALLOWED_HOSTS")
+            .unwrap_or_default()
+            .split(',')
+            .map(normalize_host)
+            .filter(|host| !host.is_empty())
+            .collect();
         Ok(cfg)
     }
 
@@ -178,6 +234,13 @@ impl Config {
             rate_limit_rpm: None,
             cache: CacheConfig::default(),
             log_bodies: false,
+            firewall_pii: true,
+            upstream_timeout_secs: DEFAULT_UPSTREAM_TIMEOUT_SECS,
+            max_request_body_bytes: DEFAULT_MAX_REQUEST_BODY_BYTES,
+            inject_stream_usage: true,
+            block_unpriced_models: true,
+            log_retention_days: None,
+            allowed_hosts: Vec::new(),
         })
     }
 }
@@ -214,14 +277,61 @@ pub fn parse_optional_rpm(raw: Option<&str>) -> Result<Option<u32>, String> {
 
 /// Parse a boolean env var (`true/1/yes/on` vs `false/0/no/off`); defaults to `false`.
 pub fn parse_bool_env(name: &str, raw: Option<&str>) -> Result<bool, String> {
+    parse_bool_env_or(name, raw, false)
+}
+
+/// Parse a boolean env var, using `default` when it is unset or empty.
+pub fn parse_bool_env_or(name: &str, raw: Option<&str>, default: bool) -> Result<bool, String> {
     let Some(text) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
-        return Ok(false);
+        return Ok(default);
     };
     match text.to_ascii_lowercase().as_str() {
         "true" | "1" | "yes" | "on" => Ok(true),
         "false" | "0" | "no" | "off" => Ok(false),
         other => Err(format!(
             "Invalid {name} '{other}': expected true/false (or 1/0)"
+        )),
+    }
+}
+
+/// Parse `UNPRICED_MODELS` (`block` default | `allow`) into "should block".
+pub fn parse_unpriced_policy(raw: Option<&str>) -> Result<bool, String> {
+    match raw
+        .map(str::trim)
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "" | "block" => Ok(true),
+        "allow" => Ok(false),
+        other => Err(format!(
+            "Invalid UNPRICED_MODELS '{other}': expected block or allow"
+        )),
+    }
+}
+
+/// Reduce an `ALLOWED_HOSTS` entry to its host name, accepting `https://name:443/` as well.
+fn normalize_host(raw: &str) -> String {
+    let host = raw.trim().to_ascii_lowercase();
+    let host = host
+        .split_once("://")
+        .map_or(host.as_str(), |(_, rest)| rest);
+    let host = host.trim_end_matches('/');
+    match host.rsplit_once(':') {
+        Some((name, port)) if port.bytes().all(|b| b.is_ascii_digit()) => name.to_string(),
+        _ => host.to_string(),
+    }
+}
+
+/// Parse optional `LOG_RETENTION_DAYS`; empty/unset means rows are kept forever.
+pub fn parse_optional_days(raw: Option<&str>) -> Result<Option<u32>, String> {
+    let Some(text) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    match text.parse::<u32>() {
+        Ok(days) if days > 0 => Ok(Some(days)),
+        _ => Err(format!(
+            "Invalid LOG_RETENTION_DAYS '{text}': must be a positive integer (or unset)"
         )),
     }
 }
@@ -371,5 +481,20 @@ mod tests {
         );
         assert!(parse_positive_u64("CACHE_TTL_SECS", Some("0"), 300).is_err());
         assert!(parse_positive_usize("CACHE_MAX_ENTRIES", Some("0"), 256).is_err());
+    }
+
+    #[test]
+    fn parses_policy_flags_and_rejects_typos() {
+        for entry in ["proxy.lan", " Proxy.lan:443", "https://proxy.lan:443/"] {
+            assert_eq!(normalize_host(entry), "proxy.lan");
+        }
+        assert_eq!(parse_unpriced_policy(None), Ok(true));
+        assert_eq!(parse_unpriced_policy(Some("Allow")), Ok(false));
+        assert!(parse_unpriced_policy(Some("alow")).is_err());
+        assert_eq!(parse_optional_days(Some("")), Ok(None));
+        assert_eq!(parse_optional_days(Some("30")), Ok(Some(30)));
+        assert!(parse_optional_days(Some("0")).is_err());
+        assert_eq!(parse_bool_env_or("X", None, true), Ok(true));
+        assert_eq!(parse_bool_env_or("X", Some("off"), true), Ok(false));
     }
 }

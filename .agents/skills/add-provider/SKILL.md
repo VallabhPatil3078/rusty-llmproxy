@@ -33,13 +33,12 @@ URL validation rules enforced by [src/config.rs](../../../src/config.rs):
   fragments (`#...`) are rejected so secrets cannot leak into logs or `/healthz`.
 
 If the provider uses a non-`/v1` and non-`/openai` version prefix (for example
-`/api/paas/v4`), update `build_chat_completions_url()` in
+`/api/paas/v4`), update `build_upstream_url()` in
 [src/proxy.rs](../../../src/proxy.rs) and add a unit test for it.
 
 ## 2. Check Authentication Headers
 
-By default, `src/proxy.rs` forwards `Authorization`, `Accept`, and
-`Content-Type` only. If the new provider requires a custom auth header (such as
+`src/proxy.rs` forwards only the headers in `FORWARDED_REQUEST_HEADERS`. If the new provider requires a custom auth header (such as
 `api-key` for Azure OpenAI), explicitly allowlist it in `src/proxy.rs` and add
 an integration test verifying it is forwarded and **never logged**.
 
