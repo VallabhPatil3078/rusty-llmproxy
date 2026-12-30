@@ -271,6 +271,7 @@ const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
         ['Cache Hits', String(data.cache_hits)],
         ['Total Tokens', data.total_tokens.toLocaleString()],
         ['Est. Cost', '$' + data.total_cost_usd.toFixed(6)],
+        ['Unpriced', String(data.unpriced_requests)],
         ['Avg TTFB', data.avg_ttfb_ms.toFixed(1) + ' ms'],
         ['Avg Total', data.avg_duration_ms.toFixed(1) + ' ms'],
       ];
@@ -335,12 +336,14 @@ const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
         tr.appendChild(td(String(r.duration_ms), 'num'));
         tr.appendChild(td(r.total_tokens == null ? '-' : r.total_tokens.toLocaleString(), 'num'));
         let tail = '-';
+        // ~ marks a guess: upstream never reported token usage.
+        const usd = r.estimated_cost_usd == null ? '' : (r.usage_estimated ? '~$' : '$') + r.estimated_cost_usd.toFixed(6);
         if (r.error_kind && r.estimated_cost_usd != null) {
-          tail = '$' + r.estimated_cost_usd.toFixed(6) + ' (' + r.error_kind + ')';
+          tail = usd + ' (' + r.error_kind + ')';
         } else if (r.error_kind) {
           tail = r.error_kind;
         } else if (r.estimated_cost_usd != null) {
-          tail = '$' + r.estimated_cost_usd.toFixed(6);
+          tail = usd;
         }
         tr.appendChild(td(tail));
         body.appendChild(tr);

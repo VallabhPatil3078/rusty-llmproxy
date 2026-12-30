@@ -214,6 +214,7 @@ async fn enforces_daily_budget_cap_and_returns_429() {
             cache_hit: false,
             request_body: None,
             response_body: None,
+            ..Default::default()
         })
         .expect("seed today's spend");
 

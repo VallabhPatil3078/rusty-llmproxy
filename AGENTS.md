@@ -7,7 +7,7 @@ Local OpenAI-compatible LLM reverse proxy, secret firewall, and token cost debug
 
 ## Stack & Layout
 - Rust 2021 edition, `tokio`, `axum` 0.8, `reqwest` 0.12 (stream), `rusqlite` 0.32 (bundled), `toml` 0.8, `clap` 4, `futures-core` 0.3, `regex` 1, `sha2` 0.10, `serde`, `serde_json`, `tracing`, `dotenvy`
-- Modules: `src/main.rs` (CLI/boot), `src/lib.rs` (router/state), `src/config.rs` (env parsing), `src/proxy.rs` (SSE proxy), `src/dashboard.rs` (dashboard/API), `src/cache.rs` (SHA-256 cache), `src/firewall.rs` (redaction/block), `src/limiter.rs` (RPM limit), `src/usage.rs` (token parser), `src/pricing.rs` (cost table), `src/telemetry.rs` (SQLite writer)
+- Modules: `src/main.rs` (CLI/boot), `src/lib.rs` (router/state), `src/config.rs` (env parsing), `src/proxy.rs` (SSE proxy), `src/dashboard.rs` (dashboard/API), `src/cache.rs` (SHA-256 cache), `src/firewall.rs` (redaction/block), `src/credentials.rs` (`password=...` detection), `src/host_guard.rs` (Host/Origin check), `src/limiter.rs` (RPM limit), `src/budget.rs` (in-flight reservations), `src/sse_filter.rs` (hides injected usage event), `src/usage.rs` (token parser), `src/pricing.rs` (cost table), `src/telemetry.rs` (SQLite writer)
 
 ## Coding Conventions
 - Write clear, beginner-friendly Rust: avoid clever macros or unnecessary lifetimes.

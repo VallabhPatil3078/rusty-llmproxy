@@ -331,6 +331,7 @@ fn stats_cli_outputs_json_and_table_and_handles_missing_db() {
             cache_hit: false,
             request_body: None,
             response_body: None,
+            ..Default::default()
         })
         .expect("seed row");
     drop(store);
@@ -492,6 +493,7 @@ fn stats_cli_handles_recent_zero_missing_json_and_corrupt_db() {
             cache_hit: false,
             request_body: None,
             response_body: None,
+            ..Default::default()
         })
         .expect("seed row");
     drop(store);
