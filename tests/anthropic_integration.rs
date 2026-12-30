@@ -218,6 +218,9 @@ async fn streams_pass_unchanged_and_are_priced() {
     assert_eq!(text, format!("{STREAM_START}{STREAM_END}"));
     let stats = proxy.stats();
     assert_eq!(stats.total_tokens, 2_100_000);
+    assert_eq!(stats.cached_tokens, 1_000_000);
+    assert_eq!(stats.recent[0].prompt_tokens, Some(2_000_000));
+    assert_eq!(stats.recent[0].completion_tokens, Some(100_000));
     assert!(!stats.recent[0].usage_estimated);
     // 1M input at $4, 1M from the cache at $0.20, 100k output at $20.
     assert!((stats.total_cost_usd - 6.2).abs() < 1e-9);

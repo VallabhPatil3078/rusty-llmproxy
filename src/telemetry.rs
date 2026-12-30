@@ -62,6 +62,8 @@ pub struct StatsSummary {
     /// Requests that used tokens but have no price, so their cost is missing below.
     pub unpriced_requests: u64,
     pub prompt_tokens: u64,
+    /// Part of `prompt_tokens` that the provider read from its own cache, at a lower price.
+    pub cached_tokens: u64,
     pub completion_tokens: u64,
     pub total_tokens: u64,
     pub total_cost_usd: f64,
@@ -76,6 +78,8 @@ pub struct ModelStats {
     pub model: String,
     pub requests: u64,
     pub prompt_tokens: u64,
+    /// Part of `prompt_tokens` that the provider read from its own cache, at a lower price.
+    pub cached_tokens: u64,
     pub completion_tokens: u64,
     pub total_tokens: u64,
     pub total_cost_usd: f64,
@@ -90,6 +94,9 @@ pub struct RecentRequest {
     pub status: u16,
     pub ttfb_ms: u64,
     pub duration_ms: u64,
+    pub prompt_tokens: Option<u64>,
+    pub cached_tokens: Option<u64>,
+    pub completion_tokens: Option<u64>,
     pub total_tokens: Option<u64>,
     pub estimated_cost_usd: Option<f64>,
     pub error_kind: Option<String>,
@@ -659,6 +666,12 @@ fn query_summary(conn: &Connection, recent_limit: usize) -> Result<StatsSummary,
     } else {
         "0"
     };
+    // Never more than the prompt, so subtracting it cannot go below zero.
+    let cached_tokens_expr = if has_column(conn, "cached_tokens")? {
+        "MIN(cached_tokens, prompt_tokens)"
+    } else {
+        "NULL"
+    };
 
     let summary_sql = format!(
         "
@@ -673,7 +686,8 @@ fn query_summary(conn: &Connection, recent_limit: usize) -> Result<StatsSummary,
             COALESCE(SUM(estimated_cost_usd), 0.0),
             COALESCE(AVG(ttfb_ms), 0.0),
             COALESCE(AVG(duration_ms), 0.0),
-            COALESCE(SUM(CASE WHEN total_tokens > 0 AND estimated_cost_usd IS NULL THEN 1 ELSE 0 END), 0)
+            COALESCE(SUM(CASE WHEN total_tokens > 0 AND estimated_cost_usd IS NULL THEN 1 ELSE 0 END), 0),
+            COALESCE(SUM({cached_tokens_expr}), 0)
         FROM request_logs
         "
     );
@@ -692,6 +706,7 @@ fn query_summary(conn: &Connection, recent_limit: usize) -> Result<StatsSummary,
                 avg_ttfb_ms: row.get(8)?,
                 avg_duration_ms: row.get(9)?,
                 unpriced_requests: i64_to_u64(row.get(10)?),
+                cached_tokens: i64_to_u64(row.get(11)?),
                 by_model: Vec::new(),
                 recent: Vec::new(),
             })
@@ -699,7 +714,7 @@ fn query_summary(conn: &Connection, recent_limit: usize) -> Result<StatsSummary,
         .map_err(|err| format!("Failed to query summary stats: {err}"))?;
 
     let mut model_stmt = conn
-        .prepare(
+        .prepare(&format!(
             "
             SELECT
                 model,
@@ -707,14 +722,15 @@ fn query_summary(conn: &Connection, recent_limit: usize) -> Result<StatsSummary,
                 COALESCE(SUM(prompt_tokens), 0),
                 COALESCE(SUM(completion_tokens), 0),
                 COALESCE(SUM(total_tokens), 0),
-                COALESCE(SUM(estimated_cost_usd), 0.0)
+                COALESCE(SUM(estimated_cost_usd), 0.0),
+                COALESCE(SUM({cached_tokens_expr}), 0)
             FROM request_logs
             GROUP BY model
             ORDER BY COALESCE(SUM(estimated_cost_usd), 0.0) DESC,
                      COALESCE(SUM(total_tokens), 0) DESC,
                      model ASC
-            ",
-        )
+            "
+        ))
         .map_err(|err| format!("Failed to prepare model stats query: {err}"))?;
 
     let models = model_stmt
@@ -726,6 +742,7 @@ fn query_summary(conn: &Connection, recent_limit: usize) -> Result<StatsSummary,
                 completion_tokens: i64_to_u64(row.get(3)?),
                 total_tokens: i64_to_u64(row.get(4)?),
                 total_cost_usd: row.get(5)?,
+                cached_tokens: i64_to_u64(row.get(6)?),
             })
         })
         .map_err(|err| format!("Failed to query model stats: {err}"))?;
@@ -752,7 +769,10 @@ fn query_summary(conn: &Connection, recent_limit: usize) -> Result<StatsSummary,
                 error_kind,
                 {redactions_expr},
                 {cache_hit_expr},
-                {usage_estimated_expr}
+                {usage_estimated_expr},
+                prompt_tokens,
+                {cached_tokens_expr},
+                completion_tokens
             FROM request_logs
             ORDER BY id DESC
             LIMIT ?1
@@ -777,6 +797,9 @@ fn query_summary(conn: &Connection, recent_limit: usize) -> Result<StatsSummary,
                     status: u16::try_from(status_raw.max(0)).unwrap_or(0),
                     ttfb_ms: i64_to_u64(row.get(5)?),
                     duration_ms: i64_to_u64(row.get(6)?),
+                    prompt_tokens: row.get::<_, Option<i64>>(13)?.map(i64_to_u64),
+                    cached_tokens: row.get::<_, Option<i64>>(14)?.map(i64_to_u64),
+                    completion_tokens: row.get::<_, Option<i64>>(15)?.map(i64_to_u64),
                     total_tokens: total_tokens_raw.map(i64_to_u64),
                     estimated_cost_usd: row.get(8)?,
                     error_kind: row.get(9)?,
@@ -843,6 +866,7 @@ mod tests {
                 error_kind: None,
                 redactions: 2,
                 cache_hit: false,
+                cached_tokens: Some(600),
                 request_body: None,
                 response_body: None,
                 ..Default::default()
@@ -879,6 +903,10 @@ mod tests {
         assert_eq!(stats.prompt_tokens, 1000);
         assert_eq!(stats.completion_tokens, 500);
         assert_eq!(stats.total_tokens, 1500);
+        assert_eq!(stats.cached_tokens, 600);
+        assert_eq!(stats.by_model[0].cached_tokens, 600);
+        assert_eq!(stats.recent[1].cached_tokens, Some(600));
+        assert_eq!(stats.recent[0].cached_tokens, None);
         assert!((stats.total_cost_usd - 0.00045).abs() < 1e-12);
         assert!(stats.recent[0].cache_hit);
 
@@ -973,6 +1001,7 @@ mod tests {
         let s = ro.summary(5).expect("legacy summary");
         assert_eq!(s.total_redactions, 0);
         assert_eq!(s.cache_hits, 0);
+        assert_eq!(s.cached_tokens, 0);
         assert_eq!(ro.body_snapshot(1).expect("legacy body snapshot"), None);
         drop(ro);
 
