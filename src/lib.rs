@@ -50,6 +50,7 @@ struct HealthResponse {
     status: &'static str,
     service: &'static str,
     upstream_base_url: String,
+    anthropic_upstream_base_url: String,
 }
 
 /// Simple readiness probe: `GET /healthz`.
@@ -58,6 +59,7 @@ async fn healthz(State(state): State<AppState>) -> Json<HealthResponse> {
         status: "ok",
         service: "rusty-llmproxy",
         upstream_base_url: state.config.upstream_base_url.clone(),
+        anthropic_upstream_base_url: state.config.anthropic_upstream_base_url.clone(),
     })
 }
 
@@ -133,6 +135,8 @@ pub fn build_app_with_state(
         .route("/v1/completions", post(proxy::completions))
         .route("/v1/embeddings", post(proxy::embeddings))
         .route("/v1/responses", post(proxy::responses))
+        .route("/v1/messages", post(proxy::messages))
+        .route("/v1/messages/count_tokens", post(proxy::count_tokens))
         .route("/v1/models", get(proxy::list_models))
         .route("/v1/models/{*id}", get(proxy::get_model))
         .fallback(proxy::unsupported_endpoint)

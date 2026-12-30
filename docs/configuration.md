@@ -7,6 +7,7 @@ Settings come from environment variables or a `.env` file in the directory the p
 | `PROXY_BIND_ADDR` | `127.0.0.1:8080` | Listener address (warns if non-loopback: there is no built-in auth) |
 | `ALLOWED_HOSTS` | *(unset)* | Extra comma-separated host names accepted on a loopback address (e.g. behind a local reverse proxy) |
 | `UPSTREAM_BASE_URL` | `http://127.0.0.1:9090` | OpenAI-compatible base URL (no userinfo/query/fragment) |
+| `ANTHROPIC_UPSTREAM_BASE_URL` | `https://api.anthropic.com` | Where `/v1/messages` requests go. Used side by side with `UPSTREAM_BASE_URL` |
 | `UPSTREAM_TIMEOUT_SECS` | `600` | Longest silence tolerated from upstream before a `504` |
 | `MAX_REQUEST_BODY_BYTES` | `33554432` | Largest accepted request body (32 MiB) |
 | `SECRET_FIREWALL_MODE` | `redact` | `redact` \| `block` \| `off` |
@@ -25,6 +26,21 @@ Settings come from environment variables or a `.env` file in the directory the p
 | `LOG_BODIES` | `false` | Store redacted 16 KiB body snippets in SQLite |
 | `RUST_LOG` | `rusty_llmproxy=info` | Log filter |
 
+## Providers
+
+The path of a request decides where it goes, so both kinds of tools can run at the same time:
+
+| Path | Sent to |
+| :--- | :--- |
+| `/v1/chat/completions`, `/v1/responses`, `/v1/completions`, `/v1/embeddings` | `UPSTREAM_BASE_URL` |
+| `/v1/messages`, `/v1/messages/count_tokens` | `ANTHROPIC_UPSTREAM_BASE_URL` |
+| `/v1/models` | The Anthropic one if the request has an `x-api-key` or `anthropic-version` header, otherwise the other |
+
+- Each request keeps its own API key. The proxy has none and never sends one provider's request to the other.
+- Requests are not translated between the formats: an OpenAI SDK cannot call an Anthropic-only provider through `/v1/messages`, or the other way round.
+- There is one upstream per format. To use two OpenAI-format providers at once, run a second proxy with another `PROXY_BIND_ADDR` and `DB_PATH`.
+- Gemini works through its OpenAI-compatible API. Its native format, Amazon Bedrock's and Google Cloud's are not supported.
+
 ## Other endpoints
 
 | Path | Purpose |
@@ -36,14 +52,18 @@ Settings come from environment variables or a `.env` file in the directory the p
 
 ## Model prices
 
-`pricing.toml` holds prices in USD per million tokens. It ships with OpenAI's prices as copied on the date noted in the file, so compare them with your provider's current price list. To add a model:
+`pricing.toml` holds prices in USD per million tokens. It ships with OpenAI's and Anthropic's prices as copied on the dates noted in the file, so compare them with your provider's current price list. To add a model:
 
 ```toml
 [models."my-model"]
 input_per_million = 1.0
 cached_input_per_million = 0.1   # optional
 output_per_million = 4.0
+long_prompt_above_tokens = 100_000   # optional: longer prompts cost more ...
+long_prompt_factor = 5.0             # ... by this factor
 ```
+
+For Claude, cache writes, fast mode, US-only inference and web searches are added automatically.
 
 Give local models a price of `0.0`, so a budget never blocks them. Restart the proxy after changing the file.
 

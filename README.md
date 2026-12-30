@@ -3,7 +3,7 @@
 [![CI](https://github.com/VallabhPatil3078/rusty-llmproxy/actions/workflows/ci.yml/badge.svg)](https://github.com/VallabhPatil3078/rusty-llmproxy/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-LLM tools and coding agents can send your secrets to a provider, or run up a bill, without you noticing. rusty-llmproxy runs on your machine between your tools and any OpenAI-compatible API. It removes secrets from requests, enforces a daily budget, and shows what each request cost.
+LLM tools and coding agents can send your secrets to a provider, or run up a bill, without you noticing. rusty-llmproxy runs on your machine between your tools and any OpenAI- or Anthropic-format API, such as OpenAI, Claude, Gemini, OpenRouter or Ollama. It removes secrets from requests, enforces a daily budget, and shows what each request cost.
 
 Your app sends:
 ```text
@@ -39,6 +39,7 @@ cp .env.example .env
 UPSTREAM_BASE_URL=https://api.openai.com   # or http://127.0.0.1:11434 for Ollama
 DAILY_BUDGET_USD=5.00
 ```
+Claude needs no setting. It works [side by side](docs/configuration.md#providers) with the provider you choose here.
 
 **3. Start the proxy**
 ```sh
@@ -60,7 +61,17 @@ The response headers should include `x-llmproxy-redacted: 1`. The request also a
 
 ## Connect Your Tools
 
-Most tools built on an OpenAI SDK only need this variable:
+### Claude Code and Anthropic SDKs
+
+```sh
+export ANTHROPIC_BASE_URL=http://127.0.0.1:8080
+claude
+```
+Your API key or Claude login is passed on to Anthropic. Anthropic's SDKs read the same variable.
+
+### OpenAI SDKs and compatible tools
+
+Most tools only need this variable:
 ```sh
 export OPENAI_BASE_URL=http://127.0.0.1:8080/v1
 ```
@@ -76,7 +87,9 @@ import OpenAI from "openai";
 const client = new OpenAI({ baseURL: "http://127.0.0.1:8080/v1" });
 ```
 
-Supported endpoints are `/v1/chat/completions`, `/v1/responses`, `/v1/completions`, `/v1/embeddings` and `/v1/models`. Tools that use Anthropic's own API format are not supported.
+### Supported endpoints
+
+`/v1/chat/completions`, `/v1/responses`, `/v1/completions`, `/v1/embeddings`, `/v1/messages`, `/v1/messages/count_tokens` and `/v1/models`. Batch and file uploads are refused, because the firewall and budget do not cover them.
 
 ## Everyday Use
 

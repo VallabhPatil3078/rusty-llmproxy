@@ -5,6 +5,9 @@ use std::path::PathBuf;
 /// Reasoning models can stay silent for minutes before a non-streaming answer.
 const DEFAULT_UPSTREAM_TIMEOUT_SECS: u64 = 600;
 
+/// Where Anthropic-format requests (`/v1/messages`) go unless configured otherwise.
+const DEFAULT_ANTHROPIC_UPSTREAM: &str = "https://api.anthropic.com";
+
 /// 32 MiB leaves room for several base64 images in one request.
 const DEFAULT_MAX_REQUEST_BODY_BYTES: usize = 32 * 1024 * 1024;
 
@@ -62,6 +65,8 @@ pub struct Config {
     /// Validated base URL of the upstream OpenAI-compatible API (no trailing slash,
     /// no embedded credentials, no query string, no fragment).
     pub upstream_base_url: String,
+    /// The same for requests in Anthropic's format (`/v1/messages`).
+    pub anthropic_upstream_base_url: String,
     /// Path to the local SQLite telemetry database.
     pub db_path: PathBuf,
     /// Path to the TOML model pricing table.
@@ -150,6 +155,14 @@ impl Config {
             parse_optional_days(env::var("LOG_RETENTION_DAYS").ok().as_deref())?;
 
         let mut cfg = Self::parse_all(&raw_addr, &raw_upstream, db_path, pricing_path)?;
+        if let Some(url) = env::var("ANTHROPIC_UPSTREAM_BASE_URL")
+            .ok()
+            .filter(|url| !url.trim().is_empty())
+        {
+            cfg.anthropic_upstream_base_url =
+                parse_upstream_url("ANTHROPIC_UPSTREAM_BASE_URL", &url)?;
+        }
+        cfg.reject_loops()?;
         cfg.firewall_mode = firewall_mode;
         cfg.daily_budget_usd = daily_budget_usd;
         cfg.rate_limit_rpm = rate_limit_rpm;
@@ -195,38 +208,12 @@ impl Config {
             .parse::<SocketAddr>()
             .map_err(|err| format!("Invalid PROXY_BIND_ADDR '{raw_addr}': {err}"))?;
 
-        let parsed = reqwest::Url::parse(raw_upstream.trim())
-            .map_err(|_| "Invalid UPSTREAM_BASE_URL: could not parse as a URL".to_string())?;
-
-        if parsed.scheme() != "http" && parsed.scheme() != "https" {
-            return Err(
-                "Invalid UPSTREAM_BASE_URL: scheme must be http:// or https://".to_string(),
-            );
-        }
-
-        if parsed.host_str().is_none_or(str::is_empty) {
-            return Err("Invalid UPSTREAM_BASE_URL: host must not be empty".to_string());
-        }
-
-        if !parsed.username().is_empty() || parsed.password().is_some() {
-            return Err(
-                "Invalid UPSTREAM_BASE_URL: must not contain embedded credentials".to_string(),
-            );
-        }
-
-        if parsed.query().is_some() {
-            return Err("Invalid UPSTREAM_BASE_URL: must not contain a query string".to_string());
-        }
-
-        if parsed.fragment().is_some() {
-            return Err("Invalid UPSTREAM_BASE_URL: must not contain a fragment".to_string());
-        }
-
-        let upstream_base_url = parsed.as_str().trim_end_matches('/').to_string();
+        let upstream_base_url = parse_upstream_url("UPSTREAM_BASE_URL", raw_upstream)?;
 
         Ok(Self {
             bind_addr,
             upstream_base_url,
+            anthropic_upstream_base_url: DEFAULT_ANTHROPIC_UPSTREAM.to_string(),
             db_path: db_path.into(),
             pricing_path: pricing_path.into(),
             firewall_mode: FirewallMode::default(),
@@ -243,6 +230,57 @@ impl Config {
             allowed_hosts: Vec::new(),
         })
     }
+
+    /// A proxy that is its own upstream would call itself until it runs out of connections.
+    fn reject_loops(&self) -> Result<(), String> {
+        let upstreams = [
+            ("UPSTREAM_BASE_URL", &self.upstream_base_url),
+            (
+                "ANTHROPIC_UPSTREAM_BASE_URL",
+                &self.anthropic_upstream_base_url,
+            ),
+        ];
+        for (name, url) in upstreams {
+            let Ok(url) = reqwest::Url::parse(url) else {
+                continue;
+            };
+            let host = url.host_str().unwrap_or_default();
+            let is_this_machine = host == "localhost"
+                || host
+                    .trim_matches(['[', ']'])
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback() || ip == self.bind_addr.ip());
+            if is_this_machine && url.port_or_known_default() == Some(self.bind_addr.port()) {
+                return Err(format!("Invalid {name}: it points at this proxy itself"));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Validate the base URL in the environment variable `name`, without repeating its value in
+/// error messages.
+fn parse_upstream_url(name: &str, raw: &str) -> Result<String, String> {
+    let invalid = |reason: &str| Err(format!("Invalid {name}: {reason}"));
+    let Ok(parsed) = reqwest::Url::parse(raw.trim()) else {
+        return invalid("could not parse as a URL");
+    };
+    if parsed.scheme() != "http" && parsed.scheme() != "https" {
+        return invalid("scheme must be http:// or https://");
+    }
+    if parsed.host_str().is_none_or(str::is_empty) {
+        return invalid("host must not be empty");
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return invalid("must not contain embedded credentials");
+    }
+    if parsed.query().is_some() {
+        return invalid("must not contain a query string");
+    }
+    if parsed.fragment().is_some() {
+        return invalid("must not contain a fragment");
+    }
+    Ok(parsed.as_str().trim_end_matches('/').to_string())
 }
 
 /// Parse optional `DAILY_BUDGET_USD`; empty/unset means unlimited.
@@ -485,6 +523,12 @@ mod tests {
 
     #[test]
     fn parses_policy_flags_and_rejects_typos() {
+        for upstream in ["http://localhost:8080/v1", "http://127.0.0.1:8080"] {
+            let config = Config::parse_values("127.0.0.1:8080", upstream).expect("valid");
+            assert!(config.reject_loops().is_err());
+        }
+        let config = Config::parse_values("127.0.0.1:8080", "http://127.0.0.1:11434");
+        assert!(config.expect("valid").reject_loops().is_ok());
         for entry in ["proxy.lan", " Proxy.lan:443", "https://proxy.lan:443/"] {
             assert_eq!(normalize_host(entry), "proxy.lan");
         }

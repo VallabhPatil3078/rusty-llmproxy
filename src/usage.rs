@@ -13,7 +13,7 @@ pub const MAX_SSE_LINE_BYTES: usize = 4 * 1024 * 1024;
 /// streamed response even if this cap is hit.
 const MAX_JSON_CAPTURE_BYTES: usize = 16 * 1024 * 1024;
 
-/// Token usage reported by OpenAI-compatible APIs.
+/// Token usage reported by the provider, in one shape for all API formats.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TokenUsage {
     pub prompt_tokens: u64,
@@ -21,6 +21,23 @@ pub struct TokenUsage {
     pub total_tokens: u64,
     /// Part of `prompt_tokens` that the provider served from its prompt cache.
     pub cached_tokens: u64,
+    /// Parts of `prompt_tokens` that Anthropic stored in its cache for 5 minutes or 1 hour,
+    /// at a higher price than plain input.
+    pub cache_write_5m_tokens: u64,
+    pub cache_write_1h_tokens: u64,
+    /// Anthropic's fast mode and US-only inference cost more per token.
+    pub fast_mode: bool,
+    pub us_only: bool,
+    /// Searches run by the provider, billed per search.
+    pub web_searches: u64,
+}
+
+/// One of several billed steps behind a single answer, such as a summary of the older
+/// conversation or an attempt by a fallback model.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BilledStep {
+    pub model: Option<String>,
+    pub usage: TokenUsage,
 }
 
 /// Optional metadata parsed from an upstream response without storing bodies.
@@ -28,6 +45,10 @@ pub struct TokenUsage {
 pub struct ResponseMeta {
     pub model: Option<String>,
     pub usage: Option<TokenUsage>,
+    /// Filled when the provider lists the steps it bills; they add up to `usage`.
+    pub steps: Vec<BilledStep>,
+    /// `usage` comes from the start of a stream, so its output count is not final.
+    pub usage_incomplete: bool,
     /// Tokens generated so far according to a rough count of the streamed text.
     /// Only used to estimate cost when upstream never reports `usage`.
     pub estimated_output_tokens: u64,
@@ -39,7 +60,8 @@ pub struct ResponseMeta {
 }
 
 /// Chat, completions and embeddings put `model`/`usage` at the top level; Responses API
-/// stream events nest the same fields inside `response`.
+/// stream events nest the same fields inside `response`, Anthropic's `message_start` event
+/// inside `message`.
 ///
 /// Fields are plain `Value`s so one oddly typed field cannot hide all the others.
 #[derive(Deserialize)]
@@ -51,6 +73,8 @@ struct RawEnvelope {
     /// An object in Responses API events; some gateways put plain text here.
     #[serde(default)]
     response: Value,
+    #[serde(default)]
+    message: Value,
 }
 
 /// Read a token count. Some gateways send `12.0` or `"12"` instead of `12`.
@@ -73,33 +97,114 @@ fn parse_usage(usage: &Value) -> Option<TokenUsage> {
     if prompt.is_none() && completion.is_none() && total.is_none() {
         return None;
     }
-    let prompt_tokens = prompt.unwrap_or(0);
     let completion_tokens = completion.unwrap_or(0);
-    let cached = token_count(&usage["prompt_tokens_details"]["cached_tokens"])
-        .or_else(|| token_count(&usage["input_tokens_details"]["cached_tokens"]));
-    Some(TokenUsage {
-        prompt_tokens,
+    let mut parsed = TokenUsage {
+        prompt_tokens: prompt.unwrap_or(0),
         completion_tokens,
-        total_tokens: total.unwrap_or_else(|| prompt_tokens.saturating_add(completion_tokens)),
-        cached_tokens: cached.unwrap_or(0),
-    })
+        cached_tokens: token_count(&usage["prompt_tokens_details"]["cached_tokens"])
+            .or_else(|| token_count(&usage["input_tokens_details"]["cached_tokens"]))
+            .unwrap_or(0),
+        fast_mode: usage["speed"] == "fast",
+        us_only: usage["inference_geo"] == "us",
+        web_searches: token_count(&usage["server_tool_use"]["web_search_requests"]).unwrap_or(0),
+        ..TokenUsage::default()
+    };
+    // Anthropic reports cached input next to `input_tokens`, OpenAI as a part of it.
+    if usage["prompt_tokens"].is_null() {
+        add_anthropic_cache_tokens(usage, &mut parsed);
+    }
+    parsed.total_tokens =
+        total.unwrap_or_else(|| parsed.prompt_tokens.saturating_add(completion_tokens));
+    Some(parsed)
 }
 
-/// Parse `model` and `usage` from an OpenAI-compatible JSON payload.
+fn add_anthropic_cache_tokens(usage: &Value, parsed: &mut TokenUsage) {
+    let count = |value: &Value| token_count(value).unwrap_or(0);
+    let read = count(&usage["cache_read_input_tokens"]);
+    let written = count(&usage["cache_creation_input_tokens"]);
+    let written_1h = count(&usage["cache_creation"]["ephemeral_1h_input_tokens"]).min(written);
+    parsed.cached_tokens = parsed.cached_tokens.max(read);
+    parsed.cache_write_1h_tokens = written_1h;
+    parsed.cache_write_5m_tokens = written - written_1h;
+    parsed.prompt_tokens = parsed
+        .prompt_tokens
+        .saturating_add(read)
+        .saturating_add(written);
+}
+
+/// Anthropic's `usage.iterations` lists every billed step. The counts next to it leave out
+/// summaries and fallback attempts.
+fn parse_steps(usage: &Value) -> Vec<BilledStep> {
+    let Some(iterations) = usage["iterations"].as_array() else {
+        return Vec::new();
+    };
+    iterations
+        .iter()
+        .filter_map(|step| {
+            let mut parsed = parse_usage(step)?;
+            // Searches are only counted once, for the whole answer.
+            parsed.web_searches = 0;
+            parsed.fast_mode |= step["speed"].is_null() && usage["speed"] == "fast";
+            parsed.us_only |= usage["inference_geo"] == "us";
+            Some(BilledStep {
+                model: step["model"].as_str().map(str::to_string),
+                usage: parsed,
+            })
+        })
+        .collect()
+}
+
+/// Fill `usage` and `steps` of `meta` from one provider usage object.
+fn apply_usage(meta: &mut ResponseMeta, usage: &Value) {
+    let Some(mut parsed) = parse_usage(usage) else {
+        return;
+    };
+    meta.steps = parse_steps(usage);
+    if !meta.steps.is_empty() {
+        let sum = |field: fn(&TokenUsage) -> u64| {
+            meta.steps
+                .iter()
+                .fold(0u64, |total, step| total.saturating_add(field(&step.usage)))
+        };
+        parsed.prompt_tokens = sum(|u| u.prompt_tokens);
+        parsed.completion_tokens = sum(|u| u.completion_tokens);
+        parsed.total_tokens = sum(|u| u.total_tokens);
+        parsed.cached_tokens = sum(|u| u.cached_tokens);
+        parsed.cache_write_5m_tokens = sum(|u| u.cache_write_5m_tokens);
+        parsed.cache_write_1h_tokens = sum(|u| u.cache_write_1h_tokens);
+    }
+    meta.usage = Some(parsed);
+}
+
+/// Parse `model` and `usage` from a JSON payload in any of the supported API formats.
 pub fn parse_response_meta(bytes: &[u8]) -> ResponseMeta {
     let Ok(envelope) = serde_json::from_slice::<RawEnvelope>(bytes) else {
         return ResponseMeta::default();
     };
-    let model = [&envelope.model, &envelope.response["model"]]
-        .into_iter()
-        .filter_map(Value::as_str)
-        .find(|model| !model.trim().is_empty())
-        .map(str::to_string);
-    ResponseMeta {
+    let model = [
+        &envelope.model,
+        &envelope.response["model"],
+        &envelope.message["model"],
+    ]
+    .into_iter()
+    .filter_map(Value::as_str)
+    .find(|model| !model.trim().is_empty())
+    .map(str::to_string);
+    let mut meta = ResponseMeta {
         model,
-        usage: parse_usage(&envelope.usage).or_else(|| parse_usage(&envelope.response["usage"])),
         ..ResponseMeta::default()
+    };
+    let places = [
+        &envelope.usage,
+        &envelope.response["usage"],
+        &envelope.message["usage"],
+    ];
+    for usage in places {
+        if meta.usage.is_none() {
+            apply_usage(&mut meta, usage);
+        }
     }
+    meta
 }
 
 /// Rough token count of a request body: about four bytes per token, a flat charge for
@@ -111,6 +216,17 @@ pub fn estimate_input_tokens(value: &Value) -> u64 {
         Value::String(text) => (text.len() as u64).div_ceil(4),
         Value::Number(_) => 1,
         Value::Array(items) => items.iter().map(estimate_input_tokens).sum(),
+        // Anthropic puts images and documents into `{"type": "base64", "data": ...}`.
+        Value::Object(map) if map.get("type").is_some_and(|kind| kind == "base64") => {
+            let bytes = map.get("data").and_then(Value::as_str).map_or(0, str::len) as u64;
+            let is_image = map
+                .get("media_type")
+                .and_then(Value::as_str)
+                .is_some_and(|kind| kind.starts_with("image/"));
+            // Documents are billed per page; a page takes very roughly 100 KB for 2,000 tokens.
+            let document_tokens = if is_image { 0 } else { bytes / 50 };
+            document_tokens.max(TOKENS_PER_MEDIA_ITEM)
+        }
         Value::Object(map) => map.values().map(estimate_input_tokens).sum(),
         Value::Null | Value::Bool(_) => 0,
     }
@@ -142,6 +258,16 @@ fn visit_output_text(value: &Value, visit: &mut dyn FnMut(&str, &str)) {
         }
         return;
     }
+    // Anthropic Messages API stream events.
+    if value["type"] == "content_block_delta" {
+        for field in ["text", "thinking", "partial_json"] {
+            if let Some(text) = value["delta"][field].as_str() {
+                visit(&format!("content.{}.{field}", value["index"]), text);
+            }
+        }
+        return;
+    }
+    walk_output_text(&value["content"], "", "content", visit);
     walk_output_text(&value["choices"], "", "choices", visit);
     walk_output_text(&value["output"], "", "output", visit);
 }
@@ -151,7 +277,13 @@ fn walk_output_text(value: &Value, key: &str, path: &str, visit: &mut dyn FnMut(
         Value::String(text) => {
             let is_generated = matches!(
                 key,
-                "content" | "text" | "arguments" | "reasoning" | "reasoning_content" | "refusal"
+                "content"
+                    | "text"
+                    | "thinking"
+                    | "arguments"
+                    | "reasoning"
+                    | "reasoning_content"
+                    | "refusal"
             );
             if is_generated {
                 visit(path, text);
@@ -217,6 +349,8 @@ pub struct SseUsageParser {
     text_events: u64,
     text_bytes: u64,
     text_log: Option<TextLog>,
+    /// Anthropic spreads usage over several events; later counts replace earlier ones.
+    messages_usage: serde_json::Map<String, Value>,
 }
 
 impl SseUsageParser {
@@ -280,7 +414,12 @@ impl SseUsageParser {
         if let Ok(event) = serde_json::from_str::<Value>(payload) {
             let ends_response = matches!(
                 event["type"].as_str(),
-                Some("response.completed" | "response.incomplete" | "response.failed")
+                Some(
+                    "response.completed"
+                        | "response.incomplete"
+                        | "response.failed"
+                        | "message_stop"
+                )
             );
             self.meta.stream_completed |= ends_response;
             let mut bytes = 0;
@@ -293,6 +432,9 @@ impl SseUsageParser {
             });
             self.text_bytes = self.text_bytes.saturating_add(bytes);
             self.text_events += u64::from(bytes > 0);
+            if read_messages_usage(&event, &mut self.messages_usage, &mut self.meta) {
+                return;
+            }
         }
 
         // Fast-path: skip the metadata parse for delta chunks that carry neither field
@@ -309,6 +451,38 @@ impl SseUsageParser {
             self.meta.usage = parsed.usage;
         }
     }
+}
+
+/// Handle the two Anthropic events that carry usage. `message_start` has the input counts,
+/// `message_delta` the final output count (and possibly corrected input). `seen` collects the
+/// counts of all events so far. Returns whether `event` was one of the two.
+fn read_messages_usage(
+    event: &Value,
+    seen: &mut serde_json::Map<String, Value>,
+    meta: &mut ResponseMeta,
+) -> bool {
+    let is_start = event["type"] == "message_start";
+    if !is_start && event["type"] != "message_delta" {
+        return false;
+    }
+    let usage = if is_start {
+        meta.model = event["message"]["model"].as_str().map(str::to_string);
+        &event["message"]["usage"]
+    } else {
+        &event["usage"]
+    };
+    for (key, value) in usage.as_object().into_iter().flatten() {
+        if !value.is_null() {
+            seen.insert(key.clone(), value.clone());
+        }
+    }
+    apply_usage(meta, &Value::Object(seen.clone()));
+    if is_start {
+        meta.usage_incomplete = true;
+    } else if !usage["output_tokens"].is_null() {
+        meta.usage_incomplete = false;
+    }
+    true
 }
 
 /// Bounded tap for non-streaming JSON responses.
@@ -354,7 +528,8 @@ impl JsonUsageCollector {
 /// Unified collector selected based on whether the response is SSE or JSON.
 #[derive(Debug)]
 pub enum UsageCollector {
-    Sse(SseUsageParser),
+    /// Boxed because it is much larger than the other variant.
+    Sse(Box<SseUsageParser>),
     Json(JsonUsageCollector),
 }
 
@@ -362,10 +537,10 @@ impl UsageCollector {
     /// `keep_text` also collects the text of a stream, for opt-in body logging.
     pub fn for_response(is_sse: bool, keep_text: bool) -> Self {
         if is_sse {
-            Self::Sse(SseUsageParser {
+            Self::Sse(Box::new(SseUsageParser {
                 text_log: keep_text.then(TextLog::default),
                 ..SseUsageParser::default()
-            })
+            }))
         } else {
             Self::Json(JsonUsageCollector::new())
         }
@@ -521,6 +696,7 @@ mod tests {
                 completion_tokens: 3,
                 total_tokens: 12,
                 cached_tokens: 4,
+                ..TokenUsage::default()
             })
         );
     }
@@ -571,5 +747,63 @@ mod tests {
         log.push("a", &"r".repeat(TextLog::MAX_BYTES));
         log.push("a", " more");
         assert_eq!(log.fields["a"], "word");
+    }
+
+    #[test]
+    fn reads_anthropic_stream_usage_across_events() {
+        let mut parser = SseUsageParser::new();
+        parser.feed(b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-x\",\"usage\":{\"input_tokens\":10,\"cache_read_input_tokens\":1000,\"cache_creation_input_tokens\":300,\"cache_creation\":{\"ephemeral_5m_input_tokens\":100,\"ephemeral_1h_input_tokens\":200},\"output_tokens\":1}}}\n\n");
+        parser.feed(b"event: ping\ndata: {\"type\":\"ping\"}\n\n");
+        parser.feed(b"data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"hello\"}}\n\n");
+        assert!(parser.meta.usage_incomplete);
+        parser.feed(b"data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":50,\"cache_read_input_tokens\":null}}\n\n");
+        parser.feed(b"data: {\"type\":\"message_stop\"}\n\n");
+        let meta = parser.finish();
+        assert_eq!(meta.model.as_deref(), Some("claude-x"));
+        assert!(meta.stream_completed && !meta.usage_incomplete);
+        assert_eq!(
+            meta.usage,
+            Some(TokenUsage {
+                prompt_tokens: 1310,
+                completion_tokens: 50,
+                total_tokens: 1360,
+                cached_tokens: 1000,
+                cache_write_5m_tokens: 100,
+                cache_write_1h_tokens: 200,
+                ..TokenUsage::default()
+            })
+        );
+    }
+
+    #[test]
+    fn adds_up_all_billed_anthropic_steps() {
+        let meta = parse_response_meta(
+            br#"{"type":"message","model":"b","usage":{"input_tokens":5,"output_tokens":2,"speed":"fast",
+                "server_tool_use":{"web_search_requests":3},
+                "iterations":[{"type":"compaction","input_tokens":100,"output_tokens":10},
+                              {"type":"fallback_message","model":"b","input_tokens":5,"output_tokens":2}]}}"#,
+        );
+        let usage = meta.usage.expect("usage");
+        assert_eq!((usage.prompt_tokens, usage.completion_tokens), (105, 12));
+        assert_eq!(usage.web_searches, 3);
+        assert_eq!(meta.steps.len(), 2);
+        assert_eq!(meta.steps[1].model.as_deref(), Some("b"));
+        assert!(meta.steps[0].usage.fast_mode);
+    }
+
+    #[test]
+    fn openai_usage_is_not_mistaken_for_anthropic_usage() {
+        // Some gateways add Anthropic's field to OpenAI usage that already includes it.
+        let meta = parse_response_meta(
+            br#"{"usage":{"prompt_tokens":100,"completion_tokens":1,"cache_read_input_tokens":80}}"#,
+        );
+        assert_eq!(meta.usage.expect("usage").prompt_tokens, 100);
+    }
+
+    #[test]
+    fn base64_documents_are_not_counted_as_text() {
+        let source = |kind: &str| serde_json::json!({"type":"base64","media_type":kind,"data":"A".repeat(1_000_000)});
+        assert_eq!(estimate_input_tokens(&source("image/png")), 1_500);
+        assert_eq!(estimate_input_tokens(&source("application/pdf")), 20_000);
     }
 }

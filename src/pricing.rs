@@ -6,6 +6,14 @@ use serde::Deserialize;
 
 use crate::usage::TokenUsage;
 
+/// What Anthropic charges on top of a model's normal prices. The factors are the same for
+/// all of its models: https://platform.claude.com/docs/en/about-claude/pricing
+const CACHE_WRITE_5M_FACTOR: f64 = 1.25;
+const CACHE_WRITE_1H_FACTOR: f64 = 2.0;
+const FAST_MODE_FACTOR: f64 = 2.0;
+const US_ONLY_FACTOR: f64 = 1.1;
+const USD_PER_WEB_SEARCH: f64 = 0.01;
+
 /// Per-model token pricing in USD per 1,000,000 tokens.
 #[derive(Debug, Clone, Copy, Deserialize, Default, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -18,19 +26,46 @@ pub struct ModelPrice {
     /// When omitted, cached tokens are charged at the full input rate.
     #[serde(default)]
     pub cached_input_per_million: Option<f64>,
+    /// Some models cost more per token once the prompt is longer than this.
+    #[serde(default)]
+    pub long_prompt_above_tokens: Option<u64>,
+    /// How many times more: applies to all prices of such a request.
+    #[serde(default)]
+    pub long_prompt_factor: Option<f64>,
 }
 
 impl ModelPrice {
-    /// `cached_tokens` is the part of `usage.prompt_tokens` billed at the cached rate.
+    /// `cached_tokens` and the cache writes are parts of `usage.prompt_tokens`.
     pub fn cost(&self, usage: &TokenUsage) -> Option<f64> {
         let cached = usage.cached_tokens.min(usage.prompt_tokens);
-        let uncached = usage.prompt_tokens - cached;
-        let cached_rate = self
-            .cached_input_per_million
-            .unwrap_or(self.input_per_million);
-        let total = (uncached as f64 / 1_000_000.0) * self.input_per_million
+        let rest = usage.prompt_tokens - cached;
+        let written_5m = usage.cache_write_5m_tokens.min(rest);
+        let written_1h = usage.cache_write_1h_tokens.min(rest - written_5m);
+        let plain = rest - written_5m - written_1h;
+
+        let input_rate = self.input_per_million;
+        let cached_rate = self.cached_input_per_million.unwrap_or(input_rate);
+        let mut total = (plain as f64 / 1_000_000.0) * input_rate
             + (cached as f64 / 1_000_000.0) * cached_rate
+            + (written_5m as f64 / 1_000_000.0) * input_rate * CACHE_WRITE_5M_FACTOR
+            + (written_1h as f64 / 1_000_000.0) * input_rate * CACHE_WRITE_1H_FACTOR
             + (usage.completion_tokens as f64 / 1_000_000.0) * self.output_per_million;
+        if usage.fast_mode {
+            total *= FAST_MODE_FACTOR;
+        }
+        if usage.us_only {
+            total *= US_ONLY_FACTOR;
+        }
+        if let (Some(limit), Some(factor)) =
+            (self.long_prompt_above_tokens, self.long_prompt_factor)
+        {
+            if usage.prompt_tokens > limit {
+                total *= factor;
+            }
+        }
+        if !self.is_free() {
+            total += usage.web_searches as f64 * USD_PER_WEB_SEARCH;
+        }
         total.is_finite().then_some(total)
     }
 
@@ -66,10 +101,16 @@ impl PricingTable {
                 price.input_per_million,
                 price.output_per_million,
                 price.cached_input_per_million.unwrap_or(0.0),
+                price.long_prompt_factor.unwrap_or(0.0),
             ];
             if rates.iter().any(|rate| !rate.is_finite() || *rate < 0.0) {
                 return Err(format!(
                     "Invalid pricing for model '{model}': prices must be finite non-negative numbers"
+                ));
+            }
+            if price.long_prompt_above_tokens.is_some() != price.long_prompt_factor.is_some() {
+                return Err(format!(
+                    "Invalid pricing for model '{model}': long_prompt_above_tokens and long_prompt_factor belong together"
                 ));
             }
         }
@@ -77,7 +118,7 @@ impl PricingTable {
         Ok(table)
     }
 
-    /// Find a model's price by exact name, or without a trailing `-YYYY-MM-DD` snapshot date.
+    /// Find a model's price by exact name, or without a trailing snapshot date.
     /// Returns `None` for unlisted models so callers can tell "unknown" from "$0.00".
     pub fn find(&self, model: &str) -> Option<&ModelPrice> {
         self.models
@@ -100,15 +141,27 @@ impl PricingTable {
     }
 }
 
-/// `gpt-4o-mini-2024-07-18` -> `gpt-4o-mini`.
+/// `gpt-4o-mini-2024-07-18` -> `gpt-4o-mini`, `claude-haiku-4-5-20251001` -> `claude-haiku-4-5`.
 fn strip_snapshot_date(model: &str) -> Option<&str> {
-    let split = model.len().checked_sub(11)?;
-    let (name, date) = (model.get(..split)?, model.get(split..)?);
-    let is_date = date.bytes().enumerate().all(|(i, b)| match i {
-        0 | 5 | 8 => b == b'-',
-        _ => b.is_ascii_digit(),
-    });
-    is_date.then_some(name)
+    for (length, separators) in [(11, &[0, 5, 8][..]), (9, &[0][..])] {
+        let Some(split) = model.len().checked_sub(length) else {
+            continue;
+        };
+        let (Some(name), Some(date)) = (model.get(..split), model.get(split..)) else {
+            continue;
+        };
+        let is_date = date.bytes().enumerate().all(|(i, b)| {
+            if separators.contains(&i) {
+                b == b'-'
+            } else {
+                b.is_ascii_digit()
+            }
+        });
+        if is_date {
+            return Some(name);
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -199,6 +252,7 @@ output_per_million = 10.0
             completion_tokens: 0,
             total_tokens: 1_000_000,
             cached_tokens: 400_000,
+            ..TokenUsage::default()
         });
         assert!((cost.expect("finite") - 1.4).abs() < 1e-9);
         assert!(table.find("m-pro").is_none());
@@ -210,5 +264,40 @@ output_per_million = 10.0
         let table = PricingTable::from_toml_str(include_str!("../pricing.toml"))
             .expect("pricing.toml parses");
         assert!(table.find("gpt-4o").is_some());
+        assert!(table.find("claude-haiku-4-5-20251001").is_some());
+    }
+
+    #[test]
+    fn charges_anthropic_extras() {
+        let table = PricingTable::from_toml_str(include_str!("../pricing.toml")).expect("pricing");
+        let cost = |model: &str, usage: TokenUsage| {
+            let price = table.find(model).expect("priced");
+            price.cost(&usage).expect("finite")
+        };
+        let million = 1_000_000;
+        let cached = TokenUsage {
+            prompt_tokens: 4 * million,
+            cached_tokens: million,
+            cache_write_5m_tokens: million,
+            cache_write_1h_tokens: million,
+            completion_tokens: million,
+            ..TokenUsage::default()
+        };
+        // Opus 5.6: 4 plain + 0.20 read + 5 + 8 written + 20 output.
+        assert!((cost("claude-opus-5-6", cached) - 37.2).abs() < 1e-9);
+        let fast_us = TokenUsage {
+            fast_mode: true,
+            us_only: true,
+            web_searches: 100,
+            ..cached
+        };
+        assert!((cost("claude-opus-5-6", fast_us) - (37.2 * 2.2 + 1.0)).abs() < 1e-9);
+        // Haiku 5.5 costs five times as much per token above 100,000 prompt tokens.
+        let prompt = |prompt_tokens| TokenUsage {
+            prompt_tokens,
+            ..TokenUsage::default()
+        };
+        assert!((cost("claude-haiku-5-5", prompt(100_000)) - 0.01).abs() < 1e-9);
+        assert!((cost("claude-haiku-5-5", prompt(200_000)) - 0.1).abs() < 1e-9);
     }
 }

@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use axum::{
     body::{Body, Bytes},
-    extract::{rejection::BytesRejection, Path, State},
+    extract::{rejection::BytesRejection, Path, RawQuery, State},
     http::{
         header::{
             ACCEPT, AUTHORIZATION, CACHE_CONTROL, CONTENT_ENCODING, CONTENT_TYPE, LOCATION,
@@ -22,7 +22,7 @@ use serde_json::{json, Value};
 
 use crate::budget::Reservation;
 use crate::cache::{cache_control_has_directive, CachedResponse, ResponseCache};
-use crate::config::FirewallMode;
+use crate::config::{Config, FirewallMode};
 use crate::firewall::{
     has_duplicate_keys, has_too_many_values, hide_mcp_auth, FirewallDecision, SecretFirewall,
 };
@@ -67,6 +67,8 @@ enum Endpoint {
     Completions,
     Embeddings,
     Responses,
+    Messages,
+    CountTokens,
 }
 
 impl Endpoint {
@@ -77,6 +79,20 @@ impl Endpoint {
             Self::Completions => "/v1/completions",
             Self::Embeddings => "/v1/embeddings",
             Self::Responses => "/v1/responses",
+            Self::Messages => "/v1/messages",
+            Self::CountTokens => "/v1/messages/count_tokens",
+        }
+    }
+
+    fn is_anthropic(self) -> bool {
+        matches!(self, Self::Messages | Self::CountTokens)
+    }
+
+    fn upstream_base_url(self, config: &Config) -> &str {
+        if self.is_anthropic() {
+            &config.anthropic_upstream_base_url
+        } else {
+            &config.upstream_base_url
         }
     }
 
@@ -88,7 +104,7 @@ impl Endpoint {
     /// Responses API answers are stateful (stored, possibly still running), so replaying
     /// one from the cache could be wrong.
     fn is_cacheable(self) -> bool {
-        self != Self::Responses
+        !matches!(self, Self::Responses | Self::CountTokens)
     }
 }
 
@@ -98,12 +114,19 @@ struct RequestMeta {
     model: Option<String>,
     stream: bool,
     background: bool,
+    /// Continues something stored by the provider, so the same request can mean something else.
+    stateful: bool,
+    fast_mode: bool,
+    us_only: bool,
     input_tokens_estimate: u64,
     reserved_output_tokens: u64,
 }
 
 #[derive(Serialize)]
 struct ProxyErrorBody {
+    /// Always "error". Anthropic clients expect it; OpenAI clients ignore it.
+    #[serde(rename = "type")]
+    kind: &'static str,
     error: ProxyErrorDetail,
 }
 
@@ -117,8 +140,8 @@ struct ProxyErrorDetail {
 /// Headers that are safe to copy back from the upstream LLM API to our client.
 /// Hop-by-hop headers (`connection`, `keep-alive`, `upgrade`, `transfer-encoding`,
 /// `content-length`) are intentionally skipped so Axum/Hyper frames bodies safely.
-/// Any `x-ratelimit-*` headers are also copied to preserve SDK backoff signals.
-const FORWARDED_RESPONSE_HEADERS: [HeaderName; 7] = [
+/// Any `x-ratelimit-*` and `anthropic-*` headers are also copied to preserve SDK backoff signals.
+const FORWARDED_RESPONSE_HEADERS: [HeaderName; 8] = [
     CONTENT_TYPE,
     CACHE_CONTROL,
     RETRY_AFTER,
@@ -126,20 +149,23 @@ const FORWARDED_RESPONSE_HEADERS: [HeaderName; 7] = [
     HeaderName::from_static("retry-after-ms"),
     HeaderName::from_static("x-should-retry"),
     HeaderName::from_static("x-request-id"),
+    HeaderName::from_static("request-id"),
     HeaderName::from_static("openai-request-id"),
 ];
 
-const CACHED_RESPONSE_HEADERS: [HeaderName; 3] = [
+const CACHED_RESPONSE_HEADERS: [HeaderName; 4] = [
     CONTENT_TYPE,
     HeaderName::from_static("x-request-id"),
+    HeaderName::from_static("request-id"),
     HeaderName::from_static("openai-request-id"),
 ];
 
 const REDACTED_COUNT_HEADER: HeaderName = HeaderName::from_static("x-llmproxy-redacted");
 const CACHE_STATUS_HEADER: HeaderName = HeaderName::from_static("x-llmproxy-cache");
 
-/// Request headers passed on to upstream. Everything else (cookies, client IPs, ...) is dropped.
-/// Never log the `Authorization` value.
+/// Request headers passed on to upstream. Anthropic-format requests also keep `x-api-key` and
+/// all `anthropic-*` headers, because new ones appear with new features.
+/// Everything else (cookies, client IPs, ...) is dropped. Never log the credentials.
 const FORWARDED_REQUEST_HEADERS: [HeaderName; 9] = [
     AUTHORIZATION,
     ACCEPT,
@@ -152,6 +178,8 @@ const FORWARDED_REQUEST_HEADERS: [HeaderName; 9] = [
     HeaderName::from_static("http-referer"),
     HeaderName::from_static("x-title"),
 ];
+
+const X_API_KEY: HeaderName = HeaderName::from_static("x-api-key");
 
 struct CacheStoreCtx {
     cache: ResponseCache,
@@ -226,9 +254,61 @@ pub async fn responses(
     forward(state, headers, body, Endpoint::Responses).await
 }
 
+/// `POST /v1/messages`: Anthropic's native format, used by Claude Code and Anthropic's SDKs.
+pub async fn messages(
+    State(state): State<AppState>,
+    RawQuery(query): RawQuery,
+    headers: HeaderMap,
+    body: BodyResult,
+) -> Response {
+    let is_beta = is_beta_query(query.as_deref());
+    forward_with_query(state, headers, body, Endpoint::Messages, is_beta).await
+}
+
+/// `POST /v1/messages/count_tokens`: free, but it carries the same content as a real request.
+pub async fn count_tokens(
+    State(state): State<AppState>,
+    RawQuery(query): RawQuery,
+    headers: HeaderMap,
+    body: BodyResult,
+) -> Response {
+    let is_beta = is_beta_query(query.as_deref());
+    forward_with_query(state, headers, body, Endpoint::CountTokens, is_beta).await
+}
+
+/// Anthropic's SDKs mark beta requests with `?beta=true`. Other parameters are not forwarded,
+/// because the firewall does not look at the URL.
+fn is_beta_query(query: Option<&str>) -> bool {
+    query.is_some_and(|query| query.split('&').any(|part| part == "beta=true"))
+}
+
 /// `GET /v1/models`: free metadata lookup, so it skips limits, budget and telemetry.
-pub async fn list_models(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    forward_get(&state, &headers, "/v1/models").await
+pub async fn list_models(
+    State(state): State<AppState>,
+    RawQuery(query): RawQuery,
+    headers: HeaderMap,
+) -> Response {
+    // Only the paging parameters, so nothing else ends up in the upstream URL.
+    let paging: Vec<&str> = query
+        .as_deref()
+        .unwrap_or_default()
+        .split('&')
+        .filter(|part| {
+            let is_paging = ["limit=", "after_id=", "before_id="]
+                .iter()
+                .any(|name| part.starts_with(name));
+            is_paging
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_.=".contains(&b))
+        })
+        .collect();
+    let path = if paging.is_empty() {
+        "/v1/models".to_string()
+    } else {
+        format!("/v1/models?{}", paging.join("&"))
+    };
+    forward_get(&state, &headers, &path).await
 }
 
 /// `GET /v1/models/{id}`
@@ -257,14 +337,22 @@ pub async fn unsupported_endpoint() -> Response {
     error_response(
         StatusCode::NOT_FOUND,
         "Endpoint not supported by rusty-llmproxy. Supported: /v1/chat/completions, \
-         /v1/completions, /v1/embeddings, /v1/responses (POST) and /v1/models (GET)",
+         /v1/completions, /v1/embeddings, /v1/responses, /v1/messages, \
+         /v1/messages/count_tokens (POST) and /v1/models (GET)",
         "unsupported_endpoint",
     )
 }
 
 async fn forward_get(state: &AppState, headers: &HeaderMap, path: &str) -> Response {
-    let url = build_upstream_url(&state.config.upstream_base_url, path);
-    let request = with_forwarded_headers(state.http_client.get(&url), headers);
+    // Both API formats share this path; only Anthropic clients send one of these headers.
+    let is_anthropic = headers.contains_key("anthropic-version") || headers.contains_key(X_API_KEY);
+    let base_url = if is_anthropic {
+        &state.config.anthropic_upstream_base_url
+    } else {
+        &state.config.upstream_base_url
+    };
+    let url = build_upstream_url(base_url, path);
+    let request = with_forwarded_headers(state.http_client.get(&url), headers, is_anthropic);
     match request.send().await {
         Ok(upstream) => {
             let mut resp = Response::new(Body::empty());
@@ -296,6 +384,16 @@ async fn forward(
     headers: HeaderMap,
     body: BodyResult,
     endpoint: Endpoint,
+) -> Response {
+    forward_with_query(state, headers, body, endpoint, false).await
+}
+
+async fn forward_with_query(
+    state: AppState,
+    headers: HeaderMap,
+    body: BodyResult,
+    endpoint: Endpoint,
+    is_beta: bool,
 ) -> Response {
     let body = match body {
         Ok(body) => body,
@@ -421,10 +519,15 @@ async fn forward(
     // 3. Exact-match response cache lookup (non-streaming only; respects client Cache-Control).
     let client_no_store = cache_control_has_directive(&headers, "no-store");
     let client_bypass = client_no_store || cache_control_has_directive(&headers, "no-cache");
-    let upstream_url = build_upstream_url(&state.config.upstream_base_url, endpoint.path());
+    let mut upstream_url =
+        build_upstream_url(endpoint.upstream_base_url(&state.config), endpoint.path());
+    if is_beta {
+        upstream_url.push_str("?beta=true");
+    }
     // Skip caching when redactions occurred so distinct redacted secrets/PII
     // sharing the same template never collide on `[REDACTED:...]` placeholders.
-    let may_cache = !meta.stream && recorder.redactions == 0 && endpoint.is_cacheable();
+    let may_cache =
+        !meta.stream && recorder.redactions == 0 && endpoint.is_cacheable() && !meta.stateful;
     let cache = state.response_cache.as_ref().filter(|_| may_cache);
     let cache_key = cache.map(|_| {
         ResponseCache::compute_key(
@@ -461,7 +564,11 @@ async fn forward(
             forward_body
         };
 
-    let mut request = with_forwarded_headers(state.http_client.post(&upstream_url), &headers);
+    let mut request = with_forwarded_headers(
+        state.http_client.post(&upstream_url),
+        &headers,
+        endpoint.is_anthropic(),
+    );
     if !headers.contains_key(CONTENT_TYPE) {
         request = request.header(CONTENT_TYPE, "application/json");
     }
@@ -575,6 +682,9 @@ async fn check_budget(
     let Some(budget_usd) = state.config.daily_budget_usd else {
         return Ok(());
     };
+    if recorder.endpoint == Endpoint::CountTokens {
+        return Ok(());
+    }
     if !is_valid_json {
         return Err(Box::new(recorder.reject(
             StatusCode::BAD_REQUEST,
@@ -594,6 +704,8 @@ async fn check_budget(
             p.cost(&TokenUsage {
                 prompt_tokens: meta.input_tokens_estimate,
                 completion_tokens: meta.reserved_output_tokens,
+                fast_mode: meta.fast_mode,
+                us_only: meta.us_only,
                 ..TokenUsage::default()
             })
         })
@@ -677,6 +789,8 @@ struct RequestRecorder {
     redactions: u32,
     request_body: Option<String>,
     input_tokens_estimate: u64,
+    fast_mode: bool,
+    us_only: bool,
     /// Assumed output when a request ends without any sign of how much was generated.
     reserved_output_tokens: u64,
     ttfb_ms: Option<u64>,
@@ -713,6 +827,8 @@ impl RequestRecorder {
             redactions: 0,
             request_body: None,
             input_tokens_estimate: meta.input_tokens_estimate,
+            fast_mode: meta.fast_mode,
+            us_only: meta.us_only,
             reserved_output_tokens: meta.reserved_output_tokens,
             ttfb_ms: None,
             status: STATUS_CLIENT_CLOSED,
@@ -749,7 +865,19 @@ impl RequestRecorder {
             error_kind: Some(kind),
             ..Outcome::default()
         });
-        error_response(status, message, error_type_for(kind))
+        let mut resp = if self.endpoint.is_anthropic() {
+            // Claude Code shows this text as if it came from the API, so say who refused.
+            let message = format!("rusty-llmproxy: {message}");
+            error_response(status, &message, anthropic_error_type(status))
+        } else {
+            error_response(status, message, error_type_for(kind))
+        };
+        if kind == "budget_exceeded" {
+            // Clients retry a 429 by default, which cannot help until tomorrow.
+            resp.headers_mut()
+                .insert("x-should-retry", HeaderValue::from_static("false"));
+        }
+        resp
     }
 
     fn serve_cached(&mut self, hit: CachedResponse) -> Response {
@@ -775,7 +903,7 @@ impl RequestRecorder {
 
     /// Cost in USD, and whether it is only a guess because usage was never reported.
     fn cost(&self, outcome: &Outcome) -> (Option<f64>, bool) {
-        if outcome.cache_hit {
+        if outcome.cache_hit || self.endpoint == Endpoint::CountTokens {
             return (Some(0.0), false);
         }
         // Routers may answer with another model than requested; assume the pricier one.
@@ -787,7 +915,15 @@ impl RequestRecorder {
                 .filter_map(|model| self.state.pricing.find(model)?.cost(usage))
                 .reduce(f64::max)
         };
-        if let Some(usage) = &outcome.meta.usage {
+        let final_usage = outcome
+            .meta
+            .usage
+            .as_ref()
+            .filter(|_| !outcome.meta.usage_incomplete);
+        if let Some(usage) = final_usage {
+            if !outcome.meta.steps.is_empty() {
+                return (self.cost_of_steps(&outcome.meta), false);
+            }
             if usage.prompt_tokens == 0 && usage.completion_tokens == 0 {
                 // Only a total is known. Assume it was all of the more expensive kind.
                 let all_prompt = TokenUsage {
@@ -827,18 +963,47 @@ impl RequestRecorder {
         let seen = outcome.meta.estimated_output_tokens;
         let output_tokens = if !interrupted {
             seen
-        } else if seen == 0 {
+        } else if seen == 0 && outcome.meta.usage.is_none() {
             self.reserved_output_tokens
         } else {
             let possible = self.started_at.elapsed().as_secs_f64() * MAX_TOKENS_PER_SECOND;
             seen.max(self.reserved_output_tokens.min(possible as u64))
         };
-        let guess = highest(&TokenUsage {
+        // Anthropic streams start with the exact input counts.
+        let started_with = outcome.meta.usage.unwrap_or(TokenUsage {
             prompt_tokens: self.input_tokens_estimate,
-            completion_tokens: output_tokens,
+            fast_mode: self.fast_mode,
+            us_only: self.us_only,
             ..TokenUsage::default()
         });
+        let guess = highest(&TokenUsage {
+            completion_tokens: output_tokens.max(started_with.completion_tokens),
+            ..started_with
+        });
         (guess, guess.is_some())
+    }
+
+    /// Every step may have run on another model, at that model's price.
+    fn cost_of_steps(&self, meta: &ResponseMeta) -> Option<f64> {
+        let price_of = |model: Option<&str>| self.state.pricing.find(model?);
+        let mut total = 0.0;
+        for step in &meta.steps {
+            let price = price_of(step.model.as_deref())
+                .or_else(|| price_of(meta.model.as_deref()))
+                .or_else(|| price_of(self.request_model.as_deref()))?;
+            total += price.cost(&step.usage)?;
+        }
+        let searches = TokenUsage {
+            web_searches: meta.usage.map_or(0, |usage| usage.web_searches),
+            ..TokenUsage::default()
+        };
+        let model = meta.model.as_deref().or(self.request_model.as_deref());
+        Some(
+            total
+                + price_of(model)
+                    .and_then(|p| p.cost(&searches))
+                    .unwrap_or(0.0),
+        )
     }
 
     fn finish(&mut self, outcome: Outcome) {
@@ -1053,7 +1218,7 @@ fn snapshot_utf8(bytes: &[u8], max_bytes: usize) -> String {
 /// Prepare a request body for opt-in `LOG_BODIES`, without the MCP credentials that are
 /// forwarded on purpose.
 fn log_request_body(body: &[u8], firewall: &SecretFirewall, mode: FirewallMode) -> String {
-    let has_mcp_tool = mode != FirewallMode::Off && body.windows(5).any(|w| w == b"\"mcp\"");
+    let has_mcp_tool = mode != FirewallMode::Off && body.windows(4).any(|w| w == b"\"mcp");
     if has_mcp_tool {
         if let Ok(mut json) = serde_json::from_slice::<Value>(body) {
             hide_mcp_auth(&mut json);
@@ -1184,9 +1349,15 @@ fn build_upstream_url(base_url: &str, path: &str) -> String {
 fn with_forwarded_headers(
     mut request: reqwest::RequestBuilder,
     headers: &HeaderMap,
+    is_anthropic: bool,
 ) -> reqwest::RequestBuilder {
     for name in &FORWARDED_REQUEST_HEADERS {
         if let Some(value) = headers.get(name) {
+            request = request.header(name, value);
+        }
+    }
+    for (name, value) in headers {
+        if is_anthropic && (name.as_str().starts_with("anthropic-") || name == X_API_KEY) {
             request = request.header(name, value);
         }
     }
@@ -1207,6 +1378,14 @@ fn caller_identity(headers: &HeaderMap) -> Vec<u8> {
         }
         // Header values cannot contain newlines, so this separator is unambiguous.
         identity.push(b'\n');
+    }
+    for (name, value) in headers {
+        if name.as_str().starts_with("anthropic-") || name == X_API_KEY {
+            identity.extend_from_slice(name.as_str().as_bytes());
+            identity.push(b':');
+            identity.extend_from_slice(value.as_bytes());
+            identity.push(b'\n');
+        }
     }
     identity
 }
@@ -1237,6 +1416,18 @@ fn error_type_for(kind: &'static str) -> &'static str {
     }
 }
 
+/// `error.type` in Anthropic's format, which only knows a fixed list.
+fn anthropic_error_type(status: StatusCode) -> &'static str {
+    match status {
+        StatusCode::FORBIDDEN => "permission_error",
+        StatusCode::PAYLOAD_TOO_LARGE => "request_too_large",
+        StatusCode::TOO_MANY_REQUESTS => "rate_limit_error",
+        StatusCode::GATEWAY_TIMEOUT => "timeout_error",
+        status if status.is_client_error() => "invalid_request_error",
+        _ => "api_error",
+    }
+}
+
 /// Read the few request fields the proxy cares about.
 fn extract_request_meta(body: &Value) -> RequestMeta {
     let count = |key: &str| token_count(&body[key]).unwrap_or(1).max(1);
@@ -1261,6 +1452,9 @@ fn extract_request_meta(body: &Value) -> RequestMeta {
             .map(str::to_string),
         stream: body["stream"].as_bool().unwrap_or(false),
         background: body["background"].as_bool().unwrap_or(false),
+        stateful: !body["thread"].is_null() || !body["container"].is_null(),
+        fast_mode: body["speed"] == "fast",
+        us_only: body["inference_geo"] == "us",
         input_tokens_estimate: estimate_input_tokens(body),
         reserved_output_tokens: max_output.saturating_mul(answers),
     }
@@ -1322,7 +1516,8 @@ fn copy_response_headers(source: &HeaderMap, target: &mut HeaderMap) {
     }
 
     for (name, value) in source {
-        if name.as_str().starts_with("x-ratelimit-") {
+        let name_text = name.as_str();
+        if name_text.starts_with("x-ratelimit-") || name_text.starts_with("anthropic-") {
             target.append(name.clone(), value.clone());
         }
     }
@@ -1332,10 +1527,11 @@ fn copy_response_headers(source: &HeaderMap, target: &mut HeaderMap) {
     }
 }
 
-/// Build a JSON error response in an OpenAI-compatible shape.
+/// Build a JSON error response that both OpenAI and Anthropic clients can read.
 /// `Json(...).into_response()` never panics, avoiding `.unwrap()` in handlers.
 fn error_response(status: StatusCode, message: &str, error_type: &'static str) -> Response {
     let payload = ProxyErrorBody {
+        kind: "error",
         error: ProxyErrorDetail {
             message: message.to_string(),
             error_type,

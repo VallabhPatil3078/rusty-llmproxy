@@ -15,8 +15,8 @@
   <!-- Request path, left to right -->
   <rect x="24" y="130" width="150" height="86" rx="8" fill="#161d24" stroke="#3d4b59" stroke-width="1.5"/>
   <text x="99.0" y="157" font-size="15" fill="#e6edf3" font-weight="600" text-anchor="middle">Your app</text>
-  <text x="99.0" y="178" font-size="12.5" fill="#a3adb8" font-weight="400" text-anchor="middle">OpenAI SDK, curl,</text>
-  <text x="99.0" y="195" font-size="12.5" fill="#a3adb8" font-weight="400" text-anchor="middle">coding agent</text>
+  <text x="99.0" y="178" font-size="12.5" fill="#a3adb8" font-weight="400" text-anchor="middle">OpenAI or Anthropic</text>
+  <text x="99.0" y="195" font-size="12.5" fill="#a3adb8" font-weight="400" text-anchor="middle">SDK, Claude Code</text>
   <rect x="242" y="130" width="142" height="86" rx="8" fill="#161d24" stroke="#3d4b59" stroke-width="1.5"/>
   <text x="313.0" y="157" font-size="15" fill="#e6edf3" font-weight="600" text-anchor="middle">Host check</text>
   <text x="313.0" y="178" font-size="12.5" fill="#a3adb8" font-weight="400" text-anchor="middle">local callers only,</text>
@@ -39,8 +39,8 @@
   <text x="953.0" y="195" font-size="12.5" fill="#a3adb8" font-weight="400" text-anchor="middle">cost, optional</text>
   <rect x="1092" y="130" width="150" height="86" rx="8" fill="#161d24" stroke="#3d4b59" stroke-width="1.5"/>
   <text x="1167.0" y="157" font-size="15" fill="#e6edf3" font-weight="600" text-anchor="middle">Provider</text>
-  <text x="1167.0" y="178" font-size="12.5" fill="#a3adb8" font-weight="400" text-anchor="middle">OpenAI, Ollama or</text>
-  <text x="1167.0" y="195" font-size="12.5" fill="#a3adb8" font-weight="400" text-anchor="middle">any compatible API</text>
+  <text x="1167.0" y="178" font-size="12.5" fill="#a3adb8" font-weight="400" text-anchor="middle">OpenAI, Anthropic,</text>
+  <text x="1167.0" y="195" font-size="12.5" fill="#a3adb8" font-weight="400" text-anchor="middle">Ollama and others</text>
   <path d="M174 173 H240" fill="none" stroke="#8b949e" stroke-width="1.8" marker-end="url(#arrow)"/>
   <path d="M384 173 H400" fill="none" stroke="#8b949e" stroke-width="1.8" marker-end="url(#arrow)"/>
   <path d="M544 173 H560" fill="none" stroke="#8b949e" stroke-width="1.8" marker-end="url(#arrow)"/>
