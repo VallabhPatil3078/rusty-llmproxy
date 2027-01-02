@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.1 (2027-01-02)
+
+### New
+- Ready-made downloads for Linux and Windows, so you no longer need Rust. See [how to run them](docs/download.md).
+
+The proxy itself works the same as in 0.2.0.
+
 ## 0.2.0 (2026-12-30)
 
 ### New
