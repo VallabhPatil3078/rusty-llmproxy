@@ -26,12 +26,12 @@ deploy with GITHUB_TOKEN=[REDACTED:GITHUB_TOKEN] and DB_PASSWORD=[REDACTED:CREDE
 
 ## Quick Start
 
-You need [Rust](https://rustup.rs) 1.87 or newer and a C compiler. Linux also needs the OpenSSL headers (on Ubuntu: `sudo apt install build-essential pkg-config libssl-dev`).
+**1. Download the proxy and create your settings file**
 
-**1. Get the code and create your settings file**
+Get the file for Linux or Windows from the [latest release](https://github.com/VallabhPatil3078/rusty-llmproxy/releases/latest) and unpack it. Check the [requirements](docs/download.md#requirements) if it does not start. On other systems, [build it from source](#build-from-source).
+
+Open a terminal in the unpacked folder:
 ```sh
-git clone https://github.com/VallabhPatil3078/rusty-llmproxy.git
-cd rusty-llmproxy
 cp .env.example .env
 ```
 
@@ -44,8 +44,9 @@ If you only use Claude, leave `UPSTREAM_BASE_URL` as it is. Claude requests alwa
 
 **3. Start the proxy**
 ```sh
-cargo run --release
+./rusty-llmproxy
 ```
+On Windows: `.\rusty-llmproxy.exe`
 
 **4. Send a fake secret** from a second terminal, with the tool you use.
 
@@ -69,6 +70,17 @@ Either way, the request appears at <http://127.0.0.1:8080/dashboard>.
 
 > [!NOTE]
 > With a budget set, models missing from [`pricing.toml`](pricing.toml) are refused with a `403`. [Add yours](docs/configuration.md#model-prices), with a price of 0 for local models.
+
+### Build from source
+
+You need [Rust](https://rustup.rs) 1.87 or newer and a C compiler. Linux also needs the OpenSSL headers (on Ubuntu: `sudo apt install build-essential pkg-config libssl-dev`).
+```sh
+git clone https://github.com/VallabhPatil3078/rusty-llmproxy.git
+cd rusty-llmproxy
+cp .env.example .env
+cargo run --release
+```
+Wherever this page says `./rusty-llmproxy`, use `cargo run --release --` instead.
 
 ## Connect Your Tools
 
@@ -110,8 +122,8 @@ const client = new OpenAI({ baseURL: "http://127.0.0.1:8080/v1" });
 ## Everyday Use
 
 ```sh
-cargo run --release -- stats                     # summary in the terminal
-cargo run --release -- stats --json --recent 5   # the same as JSON
+./rusty-llmproxy stats                     # summary in the terminal
+./rusty-llmproxy stats --json --recent 5   # the same as JSON
 ```
 
 **Why are the token counts so high?** Coding agents send the whole conversation again with every request. Most of that is *cached input*, which costs much less than new input. With a Claude subscription you are not billed per token: the cost shown is what the same usage would cost through the API. [More about token counts](docs/configuration.md#token-counts)
@@ -148,7 +160,6 @@ A request that fails a check is refused before it reaches the provider.
 ## To Do
 
 - [ ] Try a second provider for real, such as Ollama or OpenAI. So far only Claude Code has been used with a real provider.
-- [ ] Offer ready-made downloads for Linux and Windows, built automatically for each release, so Rust is not needed.
 
 ## Contributing
 
