@@ -1,5 +1,6 @@
 # Rust build artifacts
 /target
+/dist
 
 # Local secrets & environment files (never commit!)
 .env

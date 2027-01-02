@@ -10,6 +10,13 @@ cargo test
 
 Tests use local mock servers, so no API key is needed. Coding conventions are in [`AGENTS.md`](AGENTS.md).
 
+## Making a release
+
+1. Set the new version in `Cargo.toml`, run `cargo check` to update `Cargo.lock`, and add a section for it to `CHANGELOG.md`.
+2. Merge that to `main`, then tag it: `git tag v0.3.0 && git push origin v0.3.0`.
+
+The [release workflow](.github/workflows/release.yml) then tests the tag, builds the Linux and Windows downloads, and publishes them with the notes from the changelog. It stops if the tag and the version in `Cargo.toml` differ.
+
 ## Project layout
 
 - `src/main.rs`: `clap` CLI (`serve` default + `stats`), graceful shutdown, startup warnings

@@ -1,0 +1,120 @@
+name: Release
+
+# Pushing a tag such as v0.3.0 builds the downloads and publishes them. Pull requests that
+# change the release files only build them, to show that it still works.
+on:
+  push:
+    tags: ["v[0-9]+.[0-9]+.[0-9]+"]
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - .github/scripts/**
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_TOOLCHAIN: "1.99.1" # keep the same as in ci.yml
+
+jobs:
+  check-version:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Check that the tag, Cargo.toml and CHANGELOG.md agree
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)".*/\1/p' Cargo.toml | head -n 1)
+          if [ "$GITHUB_EVENT_NAME" = push ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match version $version in Cargo.toml"
+            exit 1
+          fi
+          bash .github/scripts/release-notes.sh "$version"
+
+  test:
+    # Pull requests already run CI on their own.
+    if: github.event_name == 'push'
+    uses: ./.github/workflows/ci.yml
+
+  build:
+    needs: check-version
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Built inside the oldest Ubuntu with OpenSSL 3, so the program also starts on
+          # older systems. A container, because GitHub is retiring its ubuntu-22.04 runner.
+          - os: ubuntu-latest
+            container: ubuntu:22.04
+            target: x86_64-unknown-linux-gnu
+            platform: linux-x86_64
+            rustflags: ""
+          # crt-static: works without installing the Visual C++ runtime.
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            platform: windows-x86_64
+            rustflags: -C target-feature=+crt-static
+    runs-on: ${{ matrix.os }}
+    container: ${{ matrix.container }} # empty on Windows: runs directly on the runner
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Install build tools in the container
+        if: matrix.container
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential ca-certificates curl libssl-dev pkg-config
+          curl --proto '=https' --tlsv1.2 -fsS https://sh.rustup.rs -o /tmp/rustup-init.sh
+          sh /tmp/rustup-init.sh -y --profile minimal --default-toolchain none
+          echo "${CARGO_HOME:-$HOME/.cargo}/bin" >> "$GITHUB_PATH"
+      - run: rustup toolchain install ${{ env.RUST_TOOLCHAIN }} --profile minimal
+      - run: rustup default ${{ env.RUST_TOOLCHAIN }}
+      - run: cargo build --release --locked --target ${{ matrix.target }}
+        env:
+          RUSTFLAGS: ${{ matrix.rustflags }}
+      - name: Pack the download and check that it starts
+        run: bash .github/scripts/package.sh ${{ matrix.target }} ${{ matrix.platform }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.platform }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    needs: [test, build]
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write # to create the release
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          (cd dist && sha256sum -- * > SHA256SUMS && cat SHA256SUMS)
+          bash .github/scripts/release-notes.sh "${GITHUB_REF_NAME#v}" > notes.md
+          # The release exists already if it was made on GitHub or this job is run again.
+          if ! gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
+            gh release create "$GITHUB_REF_NAME" --draft --verify-tag \
+              --title "$GITHUB_REF_NAME" --notes-file notes.md
+          fi
+          gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+          # Only now make it public, so nobody sees a release without its downloads.
+          gh release edit "$GITHUB_REF_NAME" --draft=false
