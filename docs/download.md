@@ -26,7 +26,7 @@ Windows (PowerShell):
 
 The dashboard is at <http://127.0.0.1:8080/dashboard>. For a summary in the terminal, add `stats` to the command.
 
-Always start it from this folder, because it looks for `.env` and `pricing.toml` in the folder you start it in. Where `README.md` says `cargo run --release --`, use the command above instead. `README.md` also shows how to connect your tools, and `docs/configuration.md` lists all settings.
+Always start it from this folder, because it looks for `.env` and `pricing.toml` in the folder you start it in. `README.md` shows how to connect your tools, and `docs/configuration.md` lists all settings.
 
 ## Requirements
 
